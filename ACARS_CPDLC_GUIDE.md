@@ -175,9 +175,10 @@ a live controller.
 5. Open the new ACARS message when the CDU annunciates it.
 
 Stored reports can also be found under
-`ACARS -> MISC MENU -> RCVD MSGS`. Delivery normally takes a few seconds, but
-Hoppie's ACARS is a polled store-and-forward service, so allow up to roughly one
-minute before declaring the request failed.
+`ACARS -> MISC MENU -> RCVD MSGS`. Hoppie's ACARS is a polled store-and-forward
+service. Normal polling is randomized between 45 and 75 seconds. Active-dialog
+polling is randomized between 20 and 30 seconds to respect Hoppie's minimum
+interval, and the helper polls about 20 seconds after a successful downlink.
 
 For an ATIS request, use `ACARS -> REQUESTS -> ATIS`, enter the airport, select
 arrival or departure service, and select `SEND`. Online ATIS availability
@@ -231,6 +232,7 @@ itself.
 | `WAIT_LOGON` | The private Hoppie's ACARS logon code is empty. Check the selected configuration method. |
 | `WAIT_CALLSIGN` | Enter a valid flight number / `FLT ID` in the CDU. |
 | `WAIT_POLL` | The prerequisites exist, but no server exchange has succeeded yet. Wait for the initial poll, then check Internet access and the logon code. |
+| `NO_COMM` | Three or more consecutive transport or server-rejection failures occurred. The helper retries with exponential backoff up to 120 seconds and returns to `READY` after a successful poll. |
 | `DLK` is absent or `KEY/FUNCTION INOP` appears | Recheck the Zibo EFB `CMU`, `CDU` and `CPDLC` selections. |
 | METAR works but CPDLC does not | Verify the ATC facility identifier, network affiliation and that the controller's CPDLC station is online. |
 | METAR works but ATIS returns no data | Try another staffed airport or network; ATIS data is not always available. |

@@ -1,6 +1,7 @@
 #include "XPLMDataAccess.h"
 #include "XPLMDisplay.h"
 #include "XPLMGraphics.h"
+#include "XPLMPlanes.h"
 #include "XPLMPlugin.h"
 #include "XPLMProcessing.h"
 #include "XPLMUtilities.h"
@@ -26,10 +27,10 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <random>
-#include <regex>
 #include <sstream>
 #include <unordered_set>
 #include <system_error>
@@ -43,8 +44,8 @@ namespace {
 
 constexpr const char* kPluginName = "YAL_hoppiehelper";
 constexpr const char* kPluginSig = "yal.hoppiehelper";
-constexpr const char* kPluginVersion = "2.1";
-constexpr const char* kPluginDesc = "HTTP helper for Hoppie ACARS (CPDLC) v2.1";
+constexpr const char* kPluginVersion = "2.2";
+constexpr const char* kPluginDesc = "HTTP helper for Hoppie ACARS (CPDLC) v2.2";
 constexpr const char* kHoppieUrl = "https://www.hoppie.nl/acars/system/connect.html";
 constexpr const char* kZiboPluginSig = "zibomod.by.Zibo";
 constexpr const char* kWahlthoModPluginSig = "wahlthomod.by.wahltho";
@@ -52,8 +53,15 @@ constexpr const char* kWahlthoModPluginSig = "wahlthomod.by.wahltho";
 constexpr float kFlightLoopInterval = 1.0f;
 constexpr int kPollDefaultMinSeconds = 45;
 constexpr int kPollDefaultMaxSeconds = 75;
-constexpr int kPollFastMinSeconds = 12;
-constexpr int kPollFastMaxSeconds = 18;
+constexpr int kPollFastMinSeconds = 20;
+constexpr int kPollFastMaxSeconds = 30;
+constexpr double kPostSendPollSeconds = 20.0;
+constexpr double kRetryBackoffBaseSeconds = 5.0;
+constexpr double kRetryBackoffMaxSeconds = 120.0;
+constexpr int kNoCommFailureThreshold = 3;
+constexpr int kEmbeddedApiVersion = 1;
+constexpr double kInboundDuplicateWindowSeconds = 90.0;
+constexpr size_t kInboundDuplicateCacheLimit = 96;
 constexpr size_t kUpdateLogMaxEntries = 200;
 constexpr float kUpdatePopupAutoHideSeconds = 15.0f;
 constexpr float kUpdateConfirmTimeoutSeconds = 30.0f;
@@ -92,6 +100,8 @@ struct DataRefs {
     XPLMDataRef reload_request = nullptr;
     XPLMDataRef voice_seq = nullptr;
     XPLMDataRef voice_text = nullptr;
+    XPLMDataRef embedded_api_version = nullptr;
+    XPLMDataRef embedded_active = nullptr;
 };
 
 constexpr int kNumberDataRefTypes = xplmType_Int | xplmType_Float | xplmType_Double;
@@ -130,8 +140,6 @@ std::array<OwnedDataRef, 14> g_ownedDataRefs = {{
 DataRefs g_dref;
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_hoppiePassiveMode{false};
-std::atomic<bool> g_workerActive{false};
-std::thread g_worker;
 XPLMCommandRef g_reloadCmd = nullptr;
 bool g_loggedReloadCmdMissing = false;
 bool g_loggedReloadDatarefMissing = false;
@@ -150,6 +158,9 @@ struct UpdateCounters {
 
 struct HttpJob {
     JobType type;
+    unsigned transportGeneration = 0;
+    unsigned lifecycleGeneration = 0;
+    std::string sourceQueueRaw;
     std::string logon;
     std::string from;
     std::string to;
@@ -170,12 +181,16 @@ struct LegacyOutboxMessage {
 
 struct HttpResult {
     JobType type;
+    unsigned transportGeneration = 0;
+    unsigned lifecycleGeneration = 0;
+    std::string sourceQueueRaw;
     bool ok = false;
     std::string response;
     std::string error;
     long httpCode = 0;
     std::string requestTo;
     std::string requestMsgType;
+    std::string requestPacket;
     std::vector<std::string> update_log_lines;
     size_t update_log_omitted = 0;
     UpdateCounters update_counts;
@@ -189,6 +204,23 @@ struct InboundMessage {
     std::string packet;
 };
 
+struct RecentInboundMessage {
+    std::string key;
+    std::string requestPacket;
+    double timestamp = 0.0;
+};
+
+struct WorkerState {
+    std::atomic<bool> stop{false};
+    std::atomic<bool> busy{false};
+    std::atomic<bool> done{false};
+};
+
+struct RetiredWorker {
+    std::thread thread;
+    std::shared_ptr<WorkerState> state;
+};
+
 std::mutex g_mutex;
 std::condition_variable g_cv;
 std::queue<HttpJob> g_jobs;
@@ -196,7 +228,13 @@ std::queue<HttpResult> g_results;
 std::mutex g_ownedMutex;
 std::mt19937 g_rng{std::random_device{}()};
 std::deque<InboundMessage> g_pendingInbox;
+std::deque<RecentInboundMessage> g_recentInboundMessages;
 std::string g_lastBadSendQueue;
+std::thread g_worker;
+std::shared_ptr<WorkerState> g_workerState;
+std::vector<RetiredWorker> g_retiredWorkers;
+std::atomic<unsigned> g_transportGeneration{0};
+std::atomic<unsigned> g_lifecycleGeneration{0};
 
 bool g_sendPending = false;
 bool g_pollPending = false;
@@ -219,6 +257,8 @@ bool g_logonAvailable = false;
 std::string g_lastCallsign;
 double g_nextRefScanTime = 0.0;
 bool g_commEstablished = false;
+int g_consecutiveFailures = 0;
+double g_retryNotBefore = 0.0;
 bool g_ziboKnown = false;
 bool g_lastZiboReady = false;
 bool g_ziboPluginKnown = false;
@@ -226,6 +266,7 @@ bool g_lastZiboPluginPresent = false;
 bool g_tailnumKnown = false;
 bool g_lastTailnumMatches = false;
 std::string g_lastTailnum;
+bool g_loggedUnknownEmbeddedApi = false;
 
 enum class UpdatePopupMode { None, Info, Confirm, Error };
 
@@ -287,6 +328,7 @@ struct ZiboHoppieConfig {
     bool filePresent = false;
     bool enabled = false;
     std::string logon;
+    std::string sourcePath;
 };
 
 struct UpdateConfig {
@@ -364,11 +406,12 @@ bool IsPlainAckMessage(const InboundMessage& msg);
 bool ShouldPublishVoiceMessage(const InboundMessage& msg);
 void ApplyInboxMessage(const InboundMessage& msg);
 bool ParseLegacyOutboxMessage(const std::string& raw, LegacyOutboxMessage* out);
-void QueueInboundMessage(const std::string& origin, const std::string& raw, const std::string& requestTo = "", const std::string& requestMsgType = "");
+void QueueInboundMessage(const std::string& origin, const std::string& raw, const std::string& requestTo = "", const std::string& requestMsgType = "", const std::string& requestPacket = "");
 void DeliverQueuedInboxIfEmpty();
 void DropQueuedHoppieJobs();
 void EnsureWorkerThread();
-void EnqueueJob(const HttpJob& job);
+void EnqueueJob(HttpJob job);
+void ReapRetiredWorkers(bool joinAll);
 bool IsExcludedRelPath(const std::string& rel, const std::vector<std::string>& excludes);
 bool PerformUpdateJob(const HttpJob& job,
     bool dryRun,
@@ -1033,6 +1076,26 @@ std::string ToLower(const std::string& s) {
     return out;
 }
 
+std::string NormalizeConfigKey(const std::string& s) {
+    std::string out;
+    bool lastSpace = false;
+    for (unsigned char c : Trim(s)) {
+        if (c == '_' || std::isspace(c)) {
+            if (!lastSpace && !out.empty()) {
+                out.push_back(' ');
+                lastSpace = true;
+            }
+            continue;
+        }
+        out.push_back(static_cast<char>(std::tolower(c)));
+        lastSpace = false;
+    }
+    if (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
 struct UpdateTreeNode {
     std::string name;
     bool isFile = false;
@@ -1443,22 +1506,44 @@ std::string GetZiboHoppiePrefPath() {
     return dir + "/b738x_hoppie.prf";
 }
 
-bool LoadZiboHoppieConfig(ZiboHoppieConfig* config) {
-    if (!config) {
-        return false;
+std::string GetNativeEmbeddedConfigPath(bool* allowLegacyPref) {
+    if (allowLegacyPref) {
+        *allowLegacyPref = false;
     }
-    *config = ZiboHoppieConfig{};
-    std::string path = GetZiboHoppiePrefPath();
-    if (path.empty()) {
-        return false;
+    char fileName[256] = {};
+    char aircraftPath[1024] = {};
+    XPLMGetNthAircraftModel(0, fileName, aircraftPath);
+    std::string stem = ToLower(std::filesystem::path(fileName).stem().string());
+    std::string configName;
+    if (stem.rfind("b738", 0) == 0 || stem == "b737-800x") {
+        configName = "b738x.cfg";
+        if (allowLegacyPref) {
+            *allowLegacyPref = true;
+        }
+    } else if (stem.rfind("b737u", 0) == 0) {
+        configName = "b737u.cfg";
+    } else if (stem.rfind("b739u", 0) == 0) {
+        configName = "b739u.cfg";
+    } else {
+        static const std::unordered_set<std::string> kVariantStems = {
+            "737_60ng", "737_70ng", "737_80ng", "737_90ng", "737_9eng",
+            "737_70mx", "737_2hmx", "737_80mx", "737_90mx", "737_1kmx"
+        };
+        if (kVariantStems.count(stem) != 0) {
+            configName = std::filesystem::path(fileName).stem().string() + ".cfg";
+        }
     }
+    std::string dir = GetPrefsDir();
+    return dir.empty() || configName.empty() ? "" : dir + "/" + configName;
+}
 
+bool LoadHoppieConfigFile(const std::string& path, bool nativeFormat, ZiboHoppieConfig* config) {
     std::ifstream file(path);
     if (!file.is_open()) {
         return false;
     }
-
     config->filePresent = true;
+    config->sourcePath = path;
     std::string line;
     while (std::getline(file, line)) {
         std::string trimmed = Trim(line);
@@ -1469,18 +1554,35 @@ bool LoadZiboHoppieConfig(ZiboHoppieConfig* config) {
         if (eq == std::string::npos) {
             continue;
         }
-        std::string keyLower = ToLower(Trim(trimmed.substr(0, eq)));
+        std::string key = nativeFormat
+            ? NormalizeConfigKey(trimmed.substr(0, eq))
+            : ToLower(Trim(trimmed.substr(0, eq)));
         std::string value = Trim(StripQuotes(trimmed.substr(eq + 1)));
-        if (keyLower == "enabled") {
+        const std::string enabledKey = nativeFormat ? "zibomod hoppie enabled" : "enabled";
+        const std::string logonKey = nativeFormat ? "zibomod hoppie logon" : "logon";
+        if (key == enabledKey) {
             bool enabled = false;
             if (ParseBool(value, &enabled)) {
                 config->enabled = enabled;
             }
-        } else if (keyLower == "logon") {
+        } else if (key == logonKey) {
             config->logon = Trim(value);
         }
     }
     return true;
+}
+
+bool LoadZiboHoppieConfig(ZiboHoppieConfig* config) {
+    if (!config) {
+        return false;
+    }
+    *config = ZiboHoppieConfig{};
+    bool allowLegacyPref = false;
+    std::string nativePath = GetNativeEmbeddedConfigPath(&allowLegacyPref);
+    if (!nativePath.empty() && LoadHoppieConfigFile(nativePath, true, config)) {
+        return true;
+    }
+    return allowLegacyPref && LoadHoppieConfigFile(GetZiboHoppiePrefPath(), false, config);
 }
 
 std::string BuildUpdatePathError(const char* label, const std::filesystem::path& path, const std::error_code& ec) {
@@ -2189,17 +2291,33 @@ bool UpdateZiboHoppiePassiveMode(double now) {
     if (now < g_nextZiboHoppiePrefScanTime) {
         return false;
     }
-    g_nextZiboHoppiePrefScanTime = now + 2.0;
+    g_nextZiboHoppiePrefScanTime = now + 1.0;
 
-    ZiboHoppieConfig config;
-    LoadZiboHoppieConfig(&config);
-    bool passive = config.filePresent && config.enabled && !Trim(config.logon).empty();
+    g_dref.embedded_api_version = XPLMFindDataRef("hoppiebridge/embedded_api_version");
+    g_dref.embedded_active = XPLMFindDataRef("hoppiebridge/embedded_active");
+    const bool hasHandshake = g_dref.embedded_api_version && g_dref.embedded_active;
+    const int apiVersion = hasHandshake ? XPLMGetDatai(g_dref.embedded_api_version) : 0;
+    bool passive = false;
+    if (hasHandshake && apiVersion >= kEmbeddedApiVersion) {
+        passive = apiVersion > kEmbeddedApiVersion
+            || XPLMGetDatai(g_dref.embedded_active) != 0;
+        if (apiVersion > kEmbeddedApiVersion && !g_loggedUnknownEmbeddedApi) {
+            g_loggedUnknownEmbeddedApi = true;
+            LogAlways("Embedded Hoppie API version " + std::to_string(apiVersion)
+                + " is newer than supported v" + std::to_string(kEmbeddedApiVersion)
+                + "; honoring its active claim conservatively.");
+        }
+    } else if (IsZiboPluginLoaded()) {
+        ZiboHoppieConfig config;
+        LoadZiboHoppieConfig(&config);
+        passive = config.filePresent && config.enabled && !Trim(config.logon).empty();
+    }
     bool changed = passive != g_hoppiePassiveMode.load();
     if (changed) {
         g_hoppiePassiveMode.store(passive);
         LogAlways(passive
-            ? "YAL_hoppiehelper: Hoppie passive, internal Zibo Hoppie enabled"
-            : "YAL_hoppiehelper: Hoppie active, internal Zibo Hoppie disabled");
+            ? "YAL_hoppiehelper: Hoppie passive, embedded Hoppie active"
+            : "YAL_hoppiehelper: Hoppie active, embedded Hoppie inactive");
     }
     return changed;
 }
@@ -3187,6 +3305,8 @@ bool IsHoppiePassiveMode() {
 }
 
 void ResetHoppieRuntimeState(double now, bool clearBridgeOutputs) {
+    g_transportGeneration.fetch_add(1);
+    DropQueuedHoppieJobs();
     g_refsReady = false;
     g_nextRefScanTime = now;
     g_nextPollTime = 0.0;
@@ -3208,6 +3328,9 @@ void ResetHoppieRuntimeState(double now, bool clearBridgeOutputs) {
     g_lastBadSendQueue.clear();
     g_autarkAppliedCallsign.clear();
     g_pendingInbox.clear();
+    g_recentInboundMessages.clear();
+    g_consecutiveFailures = 0;
+    g_retryNotBefore = 0.0;
 }
 
 std::string UrlEncode(const std::string& input) {
@@ -3643,7 +3766,7 @@ bool PostForm(const std::string& postFields, std::string* response, std::string*
     }
     bool secure = comps.nScheme == INTERNET_SCHEME_HTTPS;
 
-    HINTERNET hSession = WinHttpOpen(L"YAL_hoppiehelper/1.0",
+    HINTERNET hSession = WinHttpOpen(L"YAL-HoppieHelper/2.2",
                                      WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME,
                                      WINHTTP_NO_PROXY_BYPASS, 0);
@@ -3747,6 +3870,8 @@ bool PostForm(const std::string& postFields, std::string* response, std::string*
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postFields.c_str());
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "YAL-HoppieHelper/2.2");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWrite);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
 
@@ -3793,6 +3918,9 @@ bool BuildPostFields(const HttpJob& job, std::string* out) {
 HttpResult RunHttpJob(const HttpJob& job) {
     HttpResult result;
     result.type = job.type;
+    result.transportGeneration = job.transportGeneration;
+    result.lifecycleGeneration = job.lifecycleGeneration;
+    result.sourceQueueRaw = job.sourceQueueRaw;
     if (job.type == JobType::Update || job.type == JobType::UpdateScan) {
         std::string summary;
         std::string err;
@@ -3833,7 +3961,80 @@ HttpResult RunHttpJob(const HttpJob& job) {
     result.httpCode = httpCode;
     result.requestTo = job.to;
     result.requestMsgType = job.msg_type;
+    result.requestPacket = job.packet;
     return result;
+}
+
+struct HoppieFrame {
+    std::string raw;
+    std::string from;
+    std::string type;
+    std::string packet;
+};
+
+bool IsHoppieTokenChar(char c) {
+    return !(c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '{' || c == '}');
+}
+
+bool ExtractHoppieFrames(const std::string& s, std::vector<HoppieFrame>* out) {
+    if (!out) {
+        return false;
+    }
+    out->clear();
+    size_t i = 0;
+    while (i < s.size()) {
+        const size_t open = s.find('{', i);
+        if (open == std::string::npos) {
+            break;
+        }
+        size_t p = open + 1;
+        while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
+        size_t tokenStart = p;
+        while (p < s.size() && IsHoppieTokenChar(s[p])) ++p;
+        std::string from = s.substr(tokenStart, p - tokenStart);
+        while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
+        tokenStart = p;
+        while (p < s.size() && IsHoppieTokenChar(s[p])) ++p;
+        std::string type = s.substr(tokenStart, p - tokenStart);
+        while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
+        if (from.empty() || type.empty() || p >= s.size() || s[p] != '{') {
+            i = open + 1;
+            continue;
+        }
+        const size_t packetStart = p + 1;
+        size_t q = packetStart;
+        int depth = 1;
+        while (q < s.size() && depth > 0) {
+            if (s[q] == '{') ++depth;
+            else if (s[q] == '}') --depth;
+            if (depth > 0) ++q;
+        }
+        if (depth != 0) {
+            break;
+        }
+        size_t r = q + 1;
+        while (r < s.size() && std::isspace(static_cast<unsigned char>(s[r]))) ++r;
+        if (r >= s.size() || s[r] != '}') {
+            i = open + 1;
+            continue;
+        }
+        HoppieFrame frame;
+        frame.raw = s.substr(open, r - open + 1);
+        frame.from = std::move(from);
+        frame.type = std::move(type);
+        frame.packet = Trim(s.substr(packetStart, q - packetStart));
+        out->push_back(std::move(frame));
+        i = r + 1;
+    }
+    return !out->empty();
+}
+
+bool IsHoppieErrorBody(const std::string& raw) {
+    const std::string lower = ToLower(Trim(raw));
+    return lower == "error"
+        || (lower.size() > 5
+            && lower.compare(0, 5, "error") == 0
+            && (std::isspace(static_cast<unsigned char>(lower[5])) || lower[5] == '{'));
 }
 
 bool ParseHoppiePayload(const std::string& raw, std::string* from, std::string* type, std::string* packet) {
@@ -3847,12 +4048,11 @@ bool ParseHoppiePayload(const std::string& raw, std::string* from, std::string* 
         if (packet) *packet = "ok";
         return true;
     }
-    static const std::regex kHoppiePattern(R"(\{([^\s]+)\s+([^\s]+)\s+\{([\s\S]+?)\}\})");
-    std::smatch match;
-    if (std::regex_search(s, match, kHoppiePattern)) {
-        if (from) *from = match[1].str();
-        if (type) *type = match[2].str();
-        if (packet) *packet = Trim(match[3].str());
+    std::vector<HoppieFrame> frames;
+    if (ExtractHoppieFrames(s, &frames)) {
+        if (from) *from = frames[0].from;
+        if (type) *type = frames[0].type;
+        if (packet) *packet = frames[0].packet;
         return true;
     }
     if (from) from->clear();
@@ -3903,10 +4103,8 @@ bool BuildInboundMessages(const std::string& origin, const std::string& raw, std
     if (trimmed.empty()) {
         return false;
     }
-    static const std::regex kHoppiePattern(R"(\{([^\s]+)\s+([^\s]+)\s+\{([\s\S]+?)\}\})");
-    std::sregex_iterator it(trimmed.begin(), trimmed.end(), kHoppiePattern);
-    std::sregex_iterator end;
-    if (it == end) {
+    std::vector<HoppieFrame> frames;
+    if (!ExtractHoppieFrames(trimmed, &frames)) {
         InboundMessage msg;
         if (!BuildInboundMessage(origin, trimmed, &msg)) {
             return false;
@@ -3914,13 +4112,13 @@ bool BuildInboundMessages(const std::string& origin, const std::string& raw, std
         out->push_back(std::move(msg));
         return true;
     }
-    for (; it != end; ++it) {
+    for (const HoppieFrame& frame : frames) {
         InboundMessage msg;
         msg.origin = origin;
-        msg.raw = Trim(it->str(0));
-        msg.from = (*it)[1].str();
-        msg.type = (*it)[2].str();
-        msg.packet = Trim((*it)[3].str());
+        msg.raw = frame.raw;
+        msg.from = frame.from;
+        msg.type = frame.type;
+        msg.packet = frame.packet;
         out->push_back(std::move(msg));
     }
     return !out->empty();
@@ -3957,6 +4155,67 @@ bool ShouldPublishVoiceMessage(const InboundMessage& msg) {
     return !payload.empty() && !IsPlainAckMessage(msg);
 }
 
+std::string NormalizeInboundDuplicatePart(const std::string& value) {
+    std::string out;
+    bool inWhitespace = false;
+    for (char c : value) {
+        if (c == '\0') {
+            continue;
+        }
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            if (!inWhitespace && !out.empty()) {
+                out.push_back(' ');
+                inWhitespace = true;
+            }
+            continue;
+        }
+        out.push_back(c);
+        inWhitespace = false;
+    }
+    if (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return Trim(out);
+}
+
+std::string InboundDuplicateKey(const InboundMessage& msg) {
+    const std::string payload = msg.packet.empty() ? msg.raw : msg.packet;
+    return NormalizeInboundDuplicatePart(msg.from) + "|"
+        + NormalizeInboundDuplicatePart(msg.type) + "|"
+        + NormalizeInboundDuplicatePart(payload);
+}
+
+bool ShouldSuppressDuplicateInbound(const InboundMessage& msg, const std::string& requestPacket) {
+    const std::string key = InboundDuplicateKey(msg);
+    if (key == "||") {
+        return false;
+    }
+    const double now = XPLMGetElapsedTime();
+    while (!g_recentInboundMessages.empty()
+        && now - g_recentInboundMessages.front().timestamp > kInboundDuplicateWindowSeconds) {
+        g_recentInboundMessages.pop_front();
+    }
+    if (msg.origin == "response") {
+        g_recentInboundMessages.push_back({key, requestPacket, now});
+        while (g_recentInboundMessages.size() > kInboundDuplicateCacheLimit) {
+            g_recentInboundMessages.pop_front();
+        }
+        return false;
+    }
+    if (msg.origin != "poll") {
+        return false;
+    }
+    for (auto it = g_recentInboundMessages.begin(); it != g_recentInboundMessages.end(); ++it) {
+        if (it->key == key) {
+            Log(LOG_INFO, "Suppressing poll echo of a direct send response (request="
+                + QuoteForLog(it->requestPacket) + ").");
+            g_recentInboundMessages.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
 void RefreshOptionalYalVoiceDataRefs() {
     g_dref.voice_seq = XPLMFindDataRef("YAL/hoppie/voice_seq");
     g_dref.voice_text = XPLMFindDataRef("YAL/hoppie/voice_text");
@@ -3991,7 +4250,7 @@ void ApplyInboxMessage(const InboundMessage& msg) {
     }
 }
 
-void QueueInboundMessage(const std::string& origin, const std::string& raw, const std::string& requestTo, const std::string& requestMsgType) {
+void QueueInboundMessage(const std::string& origin, const std::string& raw, const std::string& requestTo, const std::string& requestMsgType, const std::string& requestPacket) {
     std::vector<InboundMessage> messages;
     if (!BuildInboundMessages(origin, raw, &messages)) {
         return;
@@ -4001,6 +4260,9 @@ void QueueInboundMessage(const std::string& origin, const std::string& raw, cons
         std::string payload = msg.packet.empty() ? msg.raw : msg.packet;
         if (IsPlainAckMessage(msg)) {
             LogWire("RX ack origin=" + msg.origin + " ignored payload=" + QuoteForLog(payload));
+            continue;
+        }
+        if (ShouldSuppressDuplicateInbound(msg, requestPacket)) {
             continue;
         }
         LogWire("RX message origin=" + msg.origin
@@ -4036,33 +4298,27 @@ bool AreCommPrereqsReady(const std::string& logon, const std::string& callsign, 
     return avionicsOk && !logon.empty() && !callsign.empty();
 }
 
-void WorkerLoop() {
-    using namespace std::chrono_literals;
-
-    while (g_running.load()) {
+void WorkerLoop(const std::shared_ptr<WorkerState>& state) {
+    while (!state->stop.load()) {
         HttpJob job;
         {
             std::unique_lock<std::mutex> lock(g_mutex);
-            g_cv.wait_for(lock, 2s, [] { return !g_jobs.empty() || !g_running.load(); });
-            if (!g_running.load()) {
+            g_cv.wait(lock, [&] { return !g_jobs.empty() || state->stop.load(); });
+            if (state->stop.load()) {
                 break;
-            }
-            if (g_jobs.empty()) {
-                if (IsHoppiePassiveMode()) {
-                    break;
-                }
-                continue;
             }
             job = g_jobs.front();
             g_jobs.pop();
         }
+        state->busy.store(true);
         HttpResult result = RunHttpJob(job);
+        state->busy.store(false);
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             g_results.push(result);
         }
     }
-    g_workerActive.store(false);
+    state->done.store(true);
 }
 
 void DropQueuedHoppieJobs() {
@@ -4082,21 +4338,97 @@ void EnsureWorkerThread() {
     if (!g_running.load()) {
         return;
     }
-    if (g_worker.joinable() && !g_workerActive.load()) {
+    ReapRetiredWorkers(false);
+    if (g_worker.joinable() && g_workerState && g_workerState->done.load()) {
         g_worker.join();
+        g_workerState.reset();
     }
     if (g_worker.joinable()) {
         return;
     }
-    g_workerActive.store(true);
-    g_worker = std::thread(WorkerLoop);
+    g_workerState = std::make_shared<WorkerState>();
+    g_worker = std::thread(WorkerLoop, g_workerState);
 }
 
-void EnqueueJob(const HttpJob& job) {
+void EnqueueJob(HttpJob job) {
     EnsureWorkerThread();
+    job.lifecycleGeneration = g_lifecycleGeneration.load();
+    if (job.type == JobType::Send || job.type == JobType::Poll) {
+        job.transportGeneration = g_transportGeneration.load();
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
-    g_jobs.push(job);
+    g_jobs.push(std::move(job));
     g_cv.notify_one();
+}
+
+void RetireCurrentWorker() {
+    if (g_workerState) {
+        g_workerState->stop.store(true);
+    }
+    g_cv.notify_all();
+    if (g_worker.joinable()) {
+        g_retiredWorkers.push_back({std::move(g_worker), g_workerState});
+    }
+    g_workerState.reset();
+}
+
+void ReapRetiredWorkers(bool joinAll) {
+    for (auto it = g_retiredWorkers.begin(); it != g_retiredWorkers.end();) {
+        if (joinAll || (it->state && it->state->done.load())) {
+            if (it->thread.joinable()) {
+                it->thread.join();
+            }
+            it = g_retiredWorkers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+double RetryBackoffSeconds(int failures) {
+    double backoff = kRetryBackoffBaseSeconds;
+    for (int i = 1; i < failures && backoff < kRetryBackoffMaxSeconds; ++i) {
+        backoff *= 2.0;
+    }
+    return std::min(backoff, kRetryBackoffMaxSeconds);
+}
+
+void NoteTransportFailure() {
+    ++g_consecutiveFailures;
+    const double delay = RetryBackoffSeconds(g_consecutiveFailures);
+    g_retryNotBefore = XPLMGetElapsedTime() + delay;
+    Log(LOG_INFO, "Hoppie retry in " + std::to_string(static_cast<int>(delay))
+        + "s after failure " + std::to_string(g_consecutiveFailures) + ".");
+    if (g_consecutiveFailures >= kNoCommFailureThreshold) {
+        g_commEstablished = false;
+    }
+}
+
+void NoteTransportSuccess() {
+    g_consecutiveFailures = 0;
+    g_retryNotBefore = 0.0;
+}
+
+void ClearOutboxForCompletedJob(const HttpResult& res) {
+    if (res.sourceQueueRaw.empty()) {
+        const std::string to = Trim(GetDataRefString(g_dref.send_message_to));
+        const std::string type = Trim(GetDataRefString(g_dref.send_message_type));
+        const std::string packet = Trim(GetDataRefString(g_dref.send_message_packet));
+        if (to == res.requestTo && type == res.requestMsgType && packet == res.requestPacket) {
+            SetDataRefString(g_dref.send_message_to, "");
+            SetDataRefString(g_dref.send_message_type, "");
+            SetDataRefString(g_dref.send_message_packet, "");
+        } else if (!to.empty() || !type.empty() || !packet.empty()) {
+            Log(LOG_INFO, "Outbox changed during send; keeping the new message queued.");
+        }
+        return;
+    }
+    const std::string legacyRaw = Trim(GetDataRefString(g_dref.send_queue));
+    if (legacyRaw == res.sourceQueueRaw) {
+        SetDataRefString(g_dref.send_queue, "");
+    } else if (!legacyRaw.empty()) {
+        Log(LOG_INFO, "send_queue changed during send; keeping the new message queued.");
+    }
 }
 
 void DrainResults(bool allowHoppieDelivery) {
@@ -4108,6 +4440,13 @@ void DrainResults(bool allowHoppieDelivery) {
     while (!results.empty()) {
         HttpResult res = results.front();
         results.pop();
+        if (res.lifecycleGeneration != g_lifecycleGeneration.load()) {
+            continue;
+        }
+        if ((res.type == JobType::Send || res.type == JobType::Poll)
+            && res.transportGeneration != g_transportGeneration.load()) {
+            continue;
+        }
         if ((res.type == JobType::Send || res.type == JobType::Poll) && !allowHoppieDelivery) {
             if (res.type == JobType::Send) {
                 g_sendPending = false;
@@ -4118,40 +4457,50 @@ void DrainResults(bool allowHoppieDelivery) {
         }
         if (res.type == JobType::Send) {
             g_sendPending = false;
-            if (res.ok) {
-                SetDataRefString(g_dref.send_message_to, "");
-                SetDataRefString(g_dref.send_message_type, "");
-                SetDataRefString(g_dref.send_message_packet, "");
-                SetDataRefString(g_dref.send_queue, "");
+            if (res.ok && IsHoppieErrorBody(res.response)) {
+                ClearOutboxForCompletedJob(res);
+                SetLastError("Send rejected: " + Trim(res.response));
+                SetLastHttp("send: " + std::to_string(res.httpCode));
+                LogWire("TX rejected http=" + std::to_string(res.httpCode)
+                    + " body=" + QuoteForLog(res.response));
+                NoteTransportFailure();
+            } else if (res.ok) {
+                ClearOutboxForCompletedJob(res);
                 if (g_dref.send_count) {
                     XPLMSetDatai(g_dref.send_count, XPLMGetDatai(g_dref.send_count) + 1);
                 }
+                NoteTransportSuccess();
+                g_nextPollTime = XPLMGetElapsedTime() + kPostSendPollSeconds;
                 SetLastError("");
                 SetLastHttp("send: " + std::to_string(res.httpCode));
                 LogWire("TX result http=" + std::to_string(res.httpCode)
                     + " body=" + QuoteForLog(res.response));
-                Log(LOG_INFO, "Send ok: " + Trim(res.response));
-                QueueInboundMessage("response", res.response, res.requestTo, res.requestMsgType);
+                QueueInboundMessage("response", res.response, res.requestTo, res.requestMsgType, res.requestPacket);
             } else {
                 SetLastError("Send failed: " + res.error);
                 SetLastHttp("send: " + std::to_string(res.httpCode));
                 LogWire("TX failed http=" + std::to_string(res.httpCode)
                     + " error=" + QuoteForLog(res.error));
+                NoteTransportFailure();
             }
         } else if (res.type == JobType::Poll) {
             g_pollPending = false;
-            if (res.ok) {
+            if (res.ok && IsHoppieErrorBody(res.response)) {
+                SetLastError("Poll rejected: " + Trim(res.response));
+                SetLastHttp("poll: " + std::to_string(res.httpCode));
+                LogWire("RX poll rejected http=" + std::to_string(res.httpCode)
+                    + " body=" + QuoteForLog(res.response));
+                NoteTransportFailure();
+            } else if (res.ok) {
                 bool okOnly = IsOkOnlyCaseInsensitive(res.response);
                 if (!g_commEstablished) {
                     Log(LOG_INFO, "Poll ok. Communication ready.");
                 }
-                // Any successful poll (including polls with messages) proves the link is usable.
                 g_commEstablished = true;
+                NoteTransportSuccess();
                 if (!okOnly) {
                     LogWire("RX poll http=" + std::to_string(res.httpCode)
                         + " body=" + QuoteForLog(res.response));
-                }
-                if (!okOnly) {
                     QueueInboundMessage("poll", res.response);
                 }
                 SetLastError("");
@@ -4161,6 +4510,7 @@ void DrainResults(bool allowHoppieDelivery) {
                 SetLastHttp("poll: " + std::to_string(res.httpCode));
                 LogWire("RX poll failed http=" + std::to_string(res.httpCode)
                     + " error=" + QuoteForLog(res.error));
+                NoteTransportFailure();
             }
         } else if (res.type == JobType::UpdateScan) {
             g_updateScanPending = false;
@@ -4319,7 +4669,7 @@ void UpdateCommReady(const std::string& logon, const std::string& callsign) {
         } else if (callsign.empty()) {
             SetStatus("WAIT_CALLSIGN");
         } else if (!g_commEstablished) {
-            SetStatus("WAIT_POLL");
+            SetStatus(g_consecutiveFailures >= kNoCommFailureThreshold ? "NO_COMM" : "WAIT_POLL");
         } else {
             SetStatus("NOT_READY");
         }
@@ -4412,6 +4762,7 @@ bool HandleReloadRequest() {
 
 float FlightLoopCallback(float, float, int, void*) {
     double now = XPLMGetElapsedTime();
+    ReapRetiredWorkers(false);
     UpdatePopupVisibility(now);
     if (g_updateDecisionPending && g_updatePopupMode == UpdatePopupMode::Confirm
         && now >= g_updateDecisionDeadline) {
@@ -4429,7 +4780,6 @@ float FlightLoopCallback(float, float, int, void*) {
     if (passiveChanged && IsHoppiePassiveMode()) {
         DropQueuedHoppieJobs();
         ResetHoppieRuntimeState(now, false);
-        UnregisterHoppieDataRefs();
         FindDataRefs();
         g_cv.notify_all();
     }
@@ -4504,11 +4854,13 @@ float FlightLoopCallback(float, float, int, void*) {
     LogPollModeChange();
     bool prereqsOk = AreCommPrereqsReady(logon, callsign, nullptr);
 
-    if (!g_sendPending && !g_updatePending && commReady) {
+    const bool retryAllowed = now >= g_retryNotBefore;
+    if (!g_sendPending && !g_updatePending && commReady && retryAllowed) {
         std::string to = Trim(GetDataRefString(g_dref.send_message_to));
         std::string type = Trim(GetDataRefString(g_dref.send_message_type));
         std::string packet = Trim(GetDataRefString(g_dref.send_message_packet));
         bool usedLegacySendQueue = false;
+        std::string sourceQueueRaw;
         bool structuredReady = !to.empty() && !type.empty() && !packet.empty();
         bool structuredPartial = !to.empty() || !type.empty() || !packet.empty();
         if (!structuredReady) {
@@ -4524,6 +4876,7 @@ float FlightLoopCallback(float, float, int, void*) {
                     packet = legacy.packet;
                     structuredReady = true;
                     usedLegacySendQueue = true;
+                    sourceQueueRaw = legacyRaw;
                     g_lastBadSendQueue.clear();
                 } else if (legacyRaw != g_lastBadSendQueue) {
                     g_lastBadSendQueue = legacyRaw;
@@ -4534,6 +4887,7 @@ float FlightLoopCallback(float, float, int, void*) {
         if (structuredReady) {
             HttpJob job;
             job.type = JobType::Send;
+            job.sourceQueueRaw = sourceQueueRaw;
             job.logon = logon;
             job.from = callsign;
             job.to = to;
@@ -4546,12 +4900,11 @@ float FlightLoopCallback(float, float, int, void*) {
                 + " packet=" + QuoteForLog(packet));
             EnqueueJob(job);
             g_sendPending = true;
-            ScheduleNextPollTime(now);
         }
     }
 
     bool jobPending = g_sendPending || g_pollPending || g_updatePending;
-    if (!jobPending && prereqsOk && (!commReady || now >= g_nextPollTime)) {
+    if (!jobPending && prereqsOk && retryAllowed && (!commReady || now >= g_nextPollTime)) {
         HttpJob job;
         job.type = JobType::Poll;
         job.logon = logon;
@@ -4590,6 +4943,8 @@ void FindDataRefs() {
     g_dref.poll_count = XPLMFindDataRef("YAL/hoppie/poll_count");
     g_dref.voice_seq = XPLMFindDataRef("YAL/hoppie/voice_seq");
     g_dref.voice_text = XPLMFindDataRef("YAL/hoppie/voice_text");
+    g_dref.embedded_api_version = XPLMFindDataRef("hoppiebridge/embedded_api_version");
+    g_dref.embedded_active = XPLMFindDataRef("hoppiebridge/embedded_active");
     g_dref.reload_request = XPLMFindDataRef("YAL/command/reload");
     if (!g_dref.reload_request) {
         g_dref.reload_request = XPLMFindDataRef("yal/command/reload");
@@ -4694,6 +5049,7 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
 
 PLUGIN_API void XPluginStop() {
     XPluginDisable();
+    ReapRetiredWorkers(true);
     UnregisterHoppieDataRefs();
 #ifndef _WIN32
     curl_global_cleanup();
@@ -4703,7 +5059,7 @@ PLUGIN_API void XPluginStop() {
 PLUGIN_API int XPluginEnable() {
     double now = XPLMGetElapsedTime();
     g_running.store(true);
-    g_workerActive.store(false);
+    ReapRetiredWorkers(false);
     g_nextPollTime = 0.0;
     g_nextPrefScanTime = 0.0;
     g_nextZiboHoppiePrefScanTime = 0.0;
@@ -4715,8 +5071,6 @@ PLUGIN_API int XPluginEnable() {
     UpdateZiboHoppiePassiveMode(now);
     if (!IsHoppiePassiveMode()) {
         EnsureHoppieDataRefs();
-    } else {
-        UnregisterHoppieDataRefs();
     }
     FindDataRefs();
     g_debugLevelSource.clear();
@@ -4739,6 +5093,10 @@ PLUGIN_API int XPluginEnable() {
     g_logonAvailable = false;
     g_lastCallsign.clear();
     g_pendingInbox.clear();
+    g_recentInboundMessages.clear();
+    g_consecutiveFailures = 0;
+    g_retryNotBefore = 0.0;
+    g_loggedUnknownEmbeddedApi = false;
     g_ziboKnown = false;
     g_lastZiboReady = false;
     g_ziboPluginKnown = false;
@@ -4780,12 +5138,20 @@ PLUGIN_API void XPluginDisable() {
     bool passive = IsHoppiePassiveMode();
     XPLMUnregisterFlightLoopCallback(FlightLoopCallback, nullptr);
     g_running.store(false);
-    g_cv.notify_all();
-    if (g_worker.joinable()) {
-        g_worker.join();
+    g_lifecycleGeneration.fetch_add(1);
+    g_transportGeneration.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        std::queue<HttpJob> emptyJobs;
+        std::queue<HttpResult> emptyResults;
+        std::swap(g_jobs, emptyJobs);
+        std::swap(g_results, emptyResults);
     }
-    g_workerActive.store(false);
+    RetireCurrentWorker();
     g_commEstablished = false;
+    g_sendPending = false;
+    g_pollPending = false;
+    g_updatePending = false;
     if (!passive) {
         SetDataRefBool(g_dref.comm_ready, false);
         SetDataRefBool(g_dref.hbdr_ready, false);
@@ -4802,6 +5168,9 @@ PLUGIN_API void XPluginDisable() {
     g_logonAvailable = false;
     g_lastCallsign.clear();
     g_pendingInbox.clear();
+    g_recentInboundMessages.clear();
+    g_consecutiveFailures = 0;
+    g_retryNotBefore = 0.0;
     g_ziboKnown = false;
     g_lastZiboReady = false;
     g_ziboPluginKnown = false;
