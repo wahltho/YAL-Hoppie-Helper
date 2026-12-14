@@ -85,14 +85,23 @@ The package retains `wahltho.yal-hoppiehelper`, `xPlaneInstallation`, Zibo and
 LevelUp product IDs, stable/beta support, file sizes/hashes and no preferences
 or credentials. Install target: `Resources/plugins/YAL_HoppieHelper`.
 
-Version 2.3 is a new Stable release; 2.2 is not overwritten. Publish the ZIP,
-text manifest, JSON manifest and checksum file from the committed deploy files.
+Version 2.3 is published as a new [Stable release](https://github.com/wahltho/YAL-Hoppie-Helper/releases/tag/r2.3);
+2.2 was not overwritten. The ZIP, text manifest, JSON manifest and checksum file
+were generated locally from release commit
+`67ac1c92da5b7165c07084ff1685198804b6b930` and uploaded using the GitHub CLI.
 MTK uses the published GitHub tool-release manifest; no MTK application change
 or new catalog approval is required for this existing optional tool entry.
 
 Before publication, the exact published MTK 0.34.4 Core loaded live catalog
 2.0.16 and provisioned/installed 2.2 for all four platform selections, with both
-product filters present (29 checks). After publication, verify anonymous asset
-digests and actual production selection/provisioning plus `UpdateAvailable`
-from a real 2.2 disposable installation on all four selections. Record that
-publication evidence separately rather than treating GitHub latest as proof.
+product filters present (29 checks). After publication, all four assets were
+downloaded anonymously and checked against the local bytes, GitHub digests and
+checksum file. The downloaded ZIP/manifest passed package verification again.
+
+The published MTK 0.34.4 Core then passed 77 checks against the live catalog and
+release: both product filters, Stable selection of 2.3, actual provisioning,
+`UpdateAvailable` from an installed published 2.2, Update, Current, payload
+hashes, unowned-file preservation and Restore. All four platform selections
+were exercised on macOS with disposable installation fixtures, not a simulator.
+See the [publication receipt](RELEASE_2_3_PUBLISHED.json) for asset hashes,
+production Core identity and retained evidence references.

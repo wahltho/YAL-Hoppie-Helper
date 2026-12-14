@@ -1,0 +1,96 @@
+{
+  "verifiedAtUtc": "2026-12-14T11:02:43.9845+00:00",
+  "releaseUrl": "https://github.com/wahltho/YAL-Hoppie-Helper/releases/tag/r2.3",
+  "releaseTag": "r2.3",
+  "releaseCommit": "67ac1c92da5b7165c07084ff1685198804b6b930",
+  "channel": "stable",
+  "publicationMethod": "Local packaging and GitHub CLI upload; no GitHub Actions",
+  "previousReleasePreserved": "r2.2",
+  "anonymousDownloadVerification": {
+    "verifiedAtUtc": "2026-12-14T11:02:39.007Z",
+    "allAssetsMatchLocalBytesAndGitHubDigests": true,
+    "checksumFileVerified": true,
+    "downloadedArchiveAndManifestRevalidated": true,
+    "assets": [
+      {
+        "name": "YAL-HoppieHelper-2.3-checksums.txt",
+        "size": 292,
+        "sha256": "2cba86d7357cbb694eeafc9bbf319709f28230f91f18671e11262108be050b0a"
+      },
+      {
+        "name": "YAL-HoppieHelper-2.3-manifest.json",
+        "size": 1660,
+        "sha256": "9fbb6bd7e694d3f864e80f73a0d462efcb9da3378f057969ad0dc608333638d1"
+      },
+      {
+        "name": "YAL-HoppieHelper-2.3-manifest.txt",
+        "size": 156,
+        "sha256": "dac6769e282e614a70b555b20e62e61c12a516fe800a9f14eb39081fd5fb7e95"
+      },
+      {
+        "name": "YAL-HoppieHelper-2.3.zip",
+        "size": 1113206,
+        "sha256": "e2de06120a7b4b8d060355713f65544b2316770c968c89a246b00702a7d0fe89"
+      }
+    ]
+  },
+  "productionMtkVerification": {
+    "version": "0.34.4",
+    "assembly": "Published LevelUp.NavTableUpdater.Core.dll, not rebuilt",
+    "coreSha256": "0416d47b3473a0e42b2de9390abcd0eb9136a7be9d6d806ce42f635c4d626d70",
+    "publishedSourcePackage": "XPlane737NGMaintenanceToolkit-0.34.4-stable-osx-arm64-full.nupkg",
+    "publishedSourcePackageSha256": "cb942fff67c84bab5aaaa599bf0c1618409dd7d15329bc779724e9fa189e6cc6",
+    "liveCatalogVersion": "2.0.16",
+    "checksPassed": 77,
+    "supportedProducts": ["zibo-737ng", "levelup-737ng"],
+    "platformSelections": ["osx-arm64", "osx-x64", "linux-x64", "win-x64"],
+    "verifiedOperations": [
+      "Both product filters offer the optional X-Plane-wide package",
+      "Production Stable selection resolves r2.3",
+      "Published manifest identity, scope, products and no dependencies",
+      "Production provisioning downloads and validates the published ZIP",
+      "Install exact published r2.2 into a disposable fixture",
+      "Production inspection reports UpdateAvailable from 2.2 to 2.3",
+      "Production Update transaction installs 2.3 and inspection reports Current",
+      "All seven installed payload files match manifest hashes",
+      "Unowned user file survives Update",
+      "Restore returns to 2.2 and inspection offers 2.3 again"
+    ],
+    "executionBoundary": "Four production platform selections and filesystem transactions on macOS; no simulator or plugin execution"
+  },
+  "localQualification": {
+    "macDebugCtest": "9/9 passed",
+    "macAsanUbsanCtest": "9/9 passed",
+    "linuxAmd64ContainerCtest": "7/7 passed",
+    "windowsLocalVmExecutables": "3/3 passed; configuration passed 20 consecutive runs",
+    "windowsSkip": "One symlink-capability group; VM does not allow symlink creation",
+    "packagingTests": "3/3 passed",
+    "details": "RELEASE_2_3.md"
+  },
+  "retainedLocalEvidence": {
+    "root": "/Users/wahltho/dev/YAL Hoppiehelper/release-2.3/",
+    "files": [
+      {
+        "path": "anonymous-downloads/report.json",
+        "sha256": "428f33147cfff02085bcbbcbb1b62f13fe599a9326e02dcbe71688afb66632d7"
+      },
+      {
+        "path": "mtk-published/report.json",
+        "sha256": "9d2da6c0568c08cef283274a0248a6019871236d612b52a420ef692585509d26"
+      },
+      {
+        "path": "verify-publication.mjs",
+        "sha256": "aacfc5f77bb0e3b9530849bebd2965ea500c5796ddb2eeb8800468ae76619e0d"
+      },
+      {
+        "path": "mtk-probe/Program.cs",
+        "sha256": "3172dd57890c54bb00a1d6a5a58dba630cfd104f5225e6cb8ca4d50cc9627f41"
+      }
+    ]
+  },
+  "limitations": [
+    "No installed simulator or provider configuration was changed",
+    "No live Hoppie or SayIntentions acceptance test",
+    "Live Windows WinHTTP callbacks, actual LevelUp/public-patch consumer and audible voice acceptance remain open"
+  ]
+}
