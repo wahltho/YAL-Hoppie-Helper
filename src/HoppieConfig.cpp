@@ -504,9 +504,16 @@ bool WritePrefsAtomic(const std::string& path, const std::string& text, std::str
     }
     if (!FlushFileBuffers(file.value)) return fail("PREFS_SYNC_FAILED");
     if (!file.Close()) return fail("PREFS_WRITE_CLOSE_FAILED");
-    if (!WritableLeaf(target)) return fail("PREFS_INVALID_WRITE_TARGET");
-    if (!MoveFileExW(stage.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        return fail("PREFS_REPLACE_FAILED");
+    // Windows metadata readers/virus scanners can briefly block replacement.
+    // Retry only sharing/access conflicts, with the target rechecked each time.
+    for (unsigned attempt = 0;; ++attempt) {
+        if (!WritableLeaf(target)) return fail("PREFS_INVALID_WRITE_TARGET");
+        if (MoveFileExW(stage.c_str(), target.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) break;
+        const DWORD code = GetLastError();
+        if (attempt == 7 || (code != ERROR_ACCESS_DENIED && code != ERROR_SHARING_VIOLATION))
+            return fail("PREFS_REPLACE_FAILED");
+        Sleep(1);
     }
 #else
     Descriptor parent;

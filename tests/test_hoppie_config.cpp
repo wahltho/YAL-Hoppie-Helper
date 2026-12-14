@@ -596,6 +596,22 @@ void FileTests(const fs::path& root) {
         CHECK(allowed->Header.AceType == ACCESS_ALLOWED_ACE_TYPE);
         CHECK(EqualSid(&allowed->SidStart, reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid));
     });
+    Group("Windows persistent sharing lock fails without changing the target", [&] {
+        const auto path = root / "locked-replacement";
+        CHECK(yal::WritePrefsAtomic(path.u8string(), "original", nullptr));
+        HANDLE lock = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(lock != INVALID_HANDLE_VALUE);
+        std::string error;
+        const auto start = std::chrono::steady_clock::now();
+        const bool changed = yal::WritePrefsAtomic(path.u8string(), "replacement", &error);
+        CloseHandle(lock);
+        CHECK(!changed);
+        CHECK(error == "PREFS_REPLACE_FAILED");
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+        Contents(path, "original");
+        CHECK(!fs::exists(fs::path(path.wstring() + L".tmp")));
+    });
 #endif
     Group("concurrent atomic reader observes only complete old or new text", [&] {
         const auto path = root / "concurrent";
