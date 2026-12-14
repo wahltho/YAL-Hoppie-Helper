@@ -604,9 +604,16 @@ void FileTests(const fs::path& root) {
         CHECK(yal::WritePrefsAtomic(path.u8string(), a, nullptr));
         std::atomic<bool> done{false};
         std::atomic<bool> writeOk{true};
+        std::string writeError;
+        unsigned long nativeError = 0;
         std::thread writer([&] {
             for (int i = 0; i < 64; ++i) {
-                if (!yal::WritePrefsAtomic(path.u8string(), i % 2 == 0 ? b : a, nullptr)) {
+                if (!yal::WritePrefsAtomic(path.u8string(), i % 2 == 0 ? b : a, &writeError)) {
+#ifdef _WIN32
+                    nativeError = GetLastError();
+#else
+                    nativeError = static_cast<unsigned long>(errno);
+#endif
                     writeOk.store(false);
                     break;
                 }
@@ -622,6 +629,8 @@ void FileTests(const fs::path& root) {
             ++reads;
         } while (!done.load());
         writer.join();
+        if (!writeOk.load()) std::cerr << "Concurrent writer: " << writeError
+                                      << ", native error " << nativeError << '\n';
         CHECK(writeOk.load());
         CHECK(readOk);
         CHECK(reads > 0);
