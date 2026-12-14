@@ -5,6 +5,9 @@
 #include "XPLMPlugin.h"
 #include "XPLMProcessing.h"
 #include "XPLMUtilities.h"
+#include "HoppieConfig.h"
+#include "HoppieHttp.h"
+#include "SiWeather.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -16,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -44,9 +48,8 @@ namespace {
 
 constexpr const char* kPluginName = "YAL_hoppiehelper";
 constexpr const char* kPluginSig = "yal.hoppiehelper";
-constexpr const char* kPluginVersion = "2.2";
-constexpr const char* kPluginDesc = "HTTP helper for Hoppie ACARS (CPDLC) v2.2";
-constexpr const char* kHoppieUrl = "https://www.hoppie.nl/acars/system/connect.html";
+constexpr const char* kPluginVersion = "2.3";
+constexpr const char* kPluginDesc = "HTTP helper for Hoppie/SayIntentions ACARS (CPDLC) v2.3";
 constexpr const char* kZiboPluginSig = "zibomod.by.Zibo";
 constexpr const char* kWahlthoModPluginSig = "wahlthomod.by.wahltho";
 
@@ -115,7 +118,7 @@ struct OwnedDataRef {
     const char* name = nullptr;
     int types = 0;
     bool isString = false;
-    DataRefSlot slot;
+    DataRefSlot slot{};
     XPLMDataRef ref = nullptr;
     bool owned = false;
 };
@@ -144,7 +147,7 @@ XPLMCommandRef g_reloadCmd = nullptr;
 bool g_loggedReloadCmdMissing = false;
 bool g_loggedReloadDatarefMissing = false;
 
-enum class JobType { Send, Poll, Update, UpdateScan };
+enum class JobType { Send, Poll, Weather, Update, UpdateScan };
 
 struct UpdateCounters {
     size_t copied = 0;
@@ -158,6 +161,12 @@ struct UpdateCounters {
 
 struct HttpJob {
     JobType type;
+    yal::Network network = yal::Network::Hoppie;
+    uint64_t requestId = 0;
+    uint64_t weatherId = 0;
+    yal::WeatherKind weatherKind = yal::WeatherKind::Metar;
+    std::string station;
+    std::chrono::steady_clock::time_point deadline{};
     unsigned transportGeneration = 0;
     unsigned lifecycleGeneration = 0;
     std::string sourceQueueRaw;
@@ -181,6 +190,13 @@ struct LegacyOutboxMessage {
 
 struct HttpResult {
     JobType type;
+    yal::Network network = yal::Network::Hoppie;
+    uint64_t requestId = 0;
+    uint64_t weatherId = 0;
+    yal::WeatherKind weatherKind = yal::WeatherKind::Metar;
+    std::string station;
+    std::chrono::steady_clock::time_point deadline{};
+    bool submitted = false;
     unsigned transportGeneration = 0;
     unsigned lifecycleGeneration = 0;
     std::string sourceQueueRaw;
@@ -202,6 +218,8 @@ struct InboundMessage {
     std::string from;
     std::string type;
     std::string packet;
+    unsigned transportGeneration = 0;
+    unsigned lifecycleGeneration = 0;
 };
 
 struct RecentInboundMessage {
@@ -224,6 +242,8 @@ struct RetiredWorker {
 std::mutex g_mutex;
 std::condition_variable g_cv;
 std::queue<HttpJob> g_jobs;
+std::queue<HttpJob> g_netJobs;
+std::condition_variable g_netCv;
 std::queue<HttpResult> g_results;
 std::mutex g_ownedMutex;
 std::mt19937 g_rng{std::random_device{}()};
@@ -233,11 +253,57 @@ std::string g_lastBadSendQueue;
 std::thread g_worker;
 std::shared_ptr<WorkerState> g_workerState;
 std::vector<RetiredWorker> g_retiredWorkers;
+std::thread g_netWorker;
+std::shared_ptr<WorkerState> g_netWorkerState;
+std::vector<RetiredWorker> g_retiredNetWorkers;
 std::atomic<unsigned> g_transportGeneration{0};
 std::atomic<unsigned> g_lifecycleGeneration{0};
 
 bool g_sendPending = false;
 bool g_pollPending = false;
+bool g_weatherPending = false;
+uint64_t g_activeWeatherId = 0;
+std::unique_ptr<HttpJob> g_waitingSiSend;
+std::unique_ptr<HttpJob> g_waitingWeather;
+struct FailedSiTakeover {
+    HttpJob job;
+    std::string to, type, packet, raw;
+};
+std::unique_ptr<FailedSiTakeover> g_failedSiTakeover;
+std::atomic<uint64_t> g_weatherId{0};
+uint64_t g_requestId = 0;
+bool g_siOutboxArmed = false;
+bool g_lastScheduledWeather = false;
+std::string g_observedOutbox;
+std::chrono::steady_clock::time_point g_outboxObservedAt{};
+std::function<std::chrono::steady_clock::time_point()> g_clock = [] { return std::chrono::steady_clock::now(); };
+std::function<yal::http::Result(const yal::http::Request&)> g_httpExecutor = yal::http::Execute;
+
+struct TransportConfig {
+    std::string source = "NONE";
+    yal::Network network = yal::Network::Hoppie;
+    std::string key;
+    bool valid = false;
+};
+TransportConfig g_transportConfig;
+TransportConfig g_pinnedConfig;
+bool g_configPinned = false;
+bool g_restartRequired = false;
+bool g_seenYalV1 = false;
+std::array<XPLMDataRef, 4> g_yalConfigBindings{};
+std::atomic<bool> g_prereqsObserved{false};
+bool g_prefsReadFailed = false;
+yal::ProviderConfig g_providerPrefs;
+std::string g_configState = "WAIT_CONFIG";
+std::string g_transportCallsign;
+std::string g_transportAircraft;
+std::vector<std::string> g_knownSecrets;
+std::array<OwnedDataRef, 4> g_configDataRefs = {{
+    {"YAL/hoppie/helper_api_version", xplmType_Int, false},
+    {"YAL/hoppie/active_network", xplmType_Data, true},
+    {"YAL/hoppie/config_source", xplmType_Data, true},
+    {"YAL/hoppie/config_state", xplmType_Data, true},
+}};
 double g_nextPollTime = 0.0;
 int g_debugLevel = 1;
 std::string g_debugLevelSource;
@@ -409,6 +475,12 @@ bool ParseLegacyOutboxMessage(const std::string& raw, LegacyOutboxMessage* out);
 void QueueInboundMessage(const std::string& origin, const std::string& raw, const std::string& requestTo = "", const std::string& requestMsgType = "", const std::string& requestPacket = "");
 void DeliverQueuedInboxIfEmpty();
 void DropQueuedHoppieJobs();
+void CancelNetwork();
+void RefreshTransportConfiguration();
+void RegisterConfigDataRefs();
+void PublishConfigState();
+bool ObserveSiOutbox(bool ready);
+void ScheduleSiJobs(bool prereqs, bool commReady, double now);
 void EnsureWorkerThread();
 void EnqueueJob(HttpJob job);
 void ReapRetiredWorkers(bool joinAll);
@@ -433,16 +505,28 @@ void HandleUpdateDecision(bool accept, const char* reason);
 void HandleUpdateErrorAck(const char* reason);
 bool StartUpdateFromPlan(const char* reason);
 
+std::string RedactSecrets(std::string text) {
+    for (const auto& secret : g_knownSecrets) {
+        if (secret.empty()) continue;
+        size_t pos = 0;
+        while ((pos = text.find(secret, pos)) != std::string::npos) {
+            text.replace(pos, secret.size(), "[REDACTED]");
+            pos += 10;
+        }
+    }
+    return text;
+}
+
 void Log(LogLevel level, const std::string& msg) {
     if (g_debugLevel < level) {
         return;
     }
-    std::string line = std::string("[YAL HoppieHelper] ") + msg + "\n";
+    std::string line = std::string("[YAL HoppieHelper] ") + RedactSecrets(msg) + "\n";
     XPLMDebugString(line.c_str());
 }
 
 void LogAlways(const std::string& msg) {
-    std::string line = std::string("[YAL HoppieHelper] ") + msg + "\n";
+    std::string line = std::string("[YAL HoppieHelper] ") + RedactSecrets(msg) + "\n";
     XPLMDebugString(line.c_str());
 }
 
@@ -500,7 +584,7 @@ XPLMCursorStatus UpdateWindowHandleCursor(XPLMWindowID, int, int, void*) {
 void UpdateWindowHandleKey(XPLMWindowID, char, XPLMKeyFlags, char, void*, int) {
 }
 
-void UpdatePopupButtonRectsFromWindow(int left, int top, int right, int bottom) {
+void UpdatePopupButtonRectsFromWindow(int left, int, int right, int bottom) {
     if (g_updatePopupMode == UpdatePopupMode::Confirm) {
         int buttonBottom = bottom + kUpdatePopupPadding;
         int buttonTop = buttonBottom + kUpdateButtonHeight;
@@ -845,10 +929,11 @@ void SaveUpdateWindowPosition() {
         && g_updateUiConfig.windowTop == top) {
         return;
     }
-    g_updateUiConfig.hasWindowPos = true;
-    g_updateUiConfig.windowLeft = left;
-    g_updateUiConfig.windowTop = top;
-    WriteUpdateWindowPos(left, top);
+    if (WriteUpdateWindowPos(left, top)) {
+        g_updateUiConfig.hasWindowPos = true;
+        g_updateUiConfig.windowLeft = left;
+        g_updateUiConfig.windowTop = top;
+    } else Log(LOG_ERR, "UPDATE_WINDOW_PREFS_WRITE_FAILED");
 }
 
 bool WriteUpdateWindowPos(int left, int top) {
@@ -862,8 +947,10 @@ bool WriteUpdateWindowPos(int left, int top) {
     bool topFound = false;
 
     {
-        std::ifstream file(path);
-        if (file.is_open()) {
+        const auto read = yal::ReadPrefsFile(path);
+        if (read.kind == yal::FileKind::Invalid) return false;
+        std::istringstream file(read.text);
+        if (read.kind == yal::FileKind::Regular) {
             std::string line;
             while (std::getline(file, line)) {
                 std::string trimmed = Trim(line);
@@ -893,14 +980,11 @@ bool WriteUpdateWindowPos(int left, int top) {
         lines.push_back("update_window_top=" + std::to_string(top));
     }
 
-    std::ofstream out(path, std::ios::trunc);
-    if (!out.is_open()) {
-        return false;
-    }
+    std::ostringstream out;
     for (const auto& line : lines) {
         out << line << "\n";
     }
-    return true;
+    return yal::WritePrefsAtomic(path, out.str(), nullptr);
 }
 
 void UpdatePopupVisibility(double now) {
@@ -2134,10 +2218,15 @@ bool LoadHelperConfig(AutarkConfig* autark, UpdateConfig* update, UpdateUiConfig
     if (path.empty()) {
         return false;
     }
-    std::ifstream file(path);
-    if (!file.is_open()) {
+    const auto read = yal::ReadPrefsFile(path);
+    g_prefsReadFailed = read.kind == yal::FileKind::Invalid;
+    if (g_prefsReadFailed) return false;
+    if (read.kind == yal::FileKind::Absent) {
+        g_providerPrefs = yal::ProviderConfig{};
         return false;
     }
+    g_providerPrefs = yal::ParseProviderPrefs(read.text);
+    std::istringstream file(read.text);
     bool autarkKeySeen = false;
     bool updateKeySeen = false;
     bool updateEnabledSet = false;
@@ -2214,7 +2303,11 @@ bool LoadHelperConfig(AutarkConfig* autark, UpdateConfig* update, UpdateUiConfig
             }
         }
     }
-    autark->enabled = autarkKeySeen;
+    autark->enabled = autarkKeySeen || g_providerPrefs.selected;
+    if (g_providerPrefs.selected) {
+        autark->hasLogon = true;
+        autark->logon = g_providerPrefs.ActiveKey();
+    }
     if (update) {
         if (!updateEnabledSet && !update->source.empty()) {
             update->enabled = true;
@@ -2243,6 +2336,7 @@ AutarkUpdate UpdateAutarkConfig(double now) {
     UpdateConfig updateLoaded;
     UpdateUiConfig uiLoaded;
     LoadHelperConfig(&loaded, &updateLoaded, &uiLoaded);
+    if (g_prefsReadFailed) return update;
     if (!UpdateConfigEquals(g_updateConfig, updateLoaded)) {
         update.updateChanged = true;
     }
@@ -3193,13 +3287,7 @@ bool PerformUpdateJob(const HttpJob& job,
 }
 
 std::string GetActiveLogon() {
-    if (g_autarkMode) {
-        if (!g_autarkConfig.hasLogon) {
-            return "";
-        }
-        return Trim(g_autarkConfig.logon);
-    }
-    return Trim(GetDataRefString(g_dref.logon));
+    return g_transportConfig.valid && !g_restartRequired ? g_transportConfig.key : "";
 }
 
 void ApplyAutarkPollFastOverride() {
@@ -3305,8 +3393,7 @@ bool IsHoppiePassiveMode() {
 }
 
 void ResetHoppieRuntimeState(double now, bool clearBridgeOutputs) {
-    g_transportGeneration.fetch_add(1);
-    DropQueuedHoppieJobs();
+    CancelNetwork();
     g_refsReady = false;
     g_nextRefScanTime = now;
     g_nextPollTime = 0.0;
@@ -3592,6 +3679,137 @@ void UnregisterHoppieDataRefs() {
     }
 }
 
+bool ReadConfigString(XPLMDataRef ref, std::string* out, int maximum = 256) {
+    out->clear();
+    if (!ref || !(XPLMGetDataRefTypes(ref) & xplmType_Data)) return false;
+    const int size = XPLMGetDatab(ref, nullptr, 0, 0);
+    if (size < 0 || size > maximum + 1) return false;
+    if (size == 0) return true;
+    out->resize(static_cast<size_t>(size));
+    if (XPLMGetDatab(ref, &(*out)[0], 0, size) != size) return false;
+    const size_t nul = out->find('\0');
+    if (nul != std::string::npos) {
+        if (nul != out->size() - 1) return false;
+        out->pop_back();
+    }
+    return out->size() <= static_cast<size_t>(maximum);
+}
+
+void RememberSecret(const std::string& value) {
+    if (!value.empty() && g_knownSecrets.size() < 32
+        && std::find(g_knownSecrets.begin(), g_knownSecrets.end(), value) == g_knownSecrets.end()) {
+        g_knownSecrets.push_back(value);
+    }
+}
+
+void RegisterConfigDataRefs() {
+    for (auto& def : g_configDataRefs) {
+        def.slot.number = def.isString ? 0 : 1;
+        if (XPLMFindDataRef(def.name)) continue;
+        def.ref = XPLMRegisterDataAccessor(def.name, def.types, 0,
+            def.isString ? nullptr : GetDataiCB, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            def.isString ? GetDatabCB : nullptr, nullptr, &def.slot, nullptr);
+        def.owned = def.ref != nullptr;
+    }
+    PublishConfigState();
+}
+
+void UnregisterConfigDataRefs() {
+    for (auto& def : g_configDataRefs) {
+        if (def.owned && def.ref) XPLMUnregisterDataAccessor(def.ref);
+        def.ref = nullptr;
+        def.owned = false;
+    }
+}
+
+void PublishConfigState() {
+    std::lock_guard<std::mutex> lock(g_ownedMutex);
+    g_configDataRefs[1].slot.text = g_configPinned ? yal::NetworkName(g_pinnedConfig.network) : "";
+    g_configDataRefs[2].slot.text = g_transportConfig.source;
+    g_configDataRefs[3].slot.text = g_restartRequired ? "RESTART_REQUIRED"
+        : (!g_running.load() ? "DISABLED" : g_configState);
+}
+
+bool SameTransportProfile(const TransportConfig& a, const TransportConfig& b) {
+    return a.source == b.source && a.network == b.network && a.key == b.key;
+}
+
+void RefreshTransportConfiguration() {
+    TransportConfig next;
+    bool complete = false;
+    bool bindingChanged = false;
+    std::string state = "WAIT_CONFIG";
+    if (g_prefsReadFailed) {
+        next.source = g_transportConfig.source == "NONE" ? "PREFS" : g_transportConfig.source;
+        state = "INVALID";
+    } else if (g_autarkMode) {
+        next.source = "PREFS";
+        next.network = g_providerPrefs.network;
+        next.key = g_providerPrefs.ActiveKey();
+        complete = true;
+        next.valid = g_providerPrefs.valid && !next.key.empty();
+        state = next.valid ? "READY" : "INVALID";
+        RememberSecret(g_providerPrefs.hoppieKey);
+        RememberSecret(g_providerPrefs.siKey);
+    } else {
+        auto network = XPLMFindDataRef("YAL/hoppie/network");
+        auto key = XPLMFindDataRef("YAL/hoppie/si_logon");
+        auto seq = XPLMFindDataRef("YAL/hoppie/config_seq");
+        g_dref.logon = XPLMFindDataRef("YAL/hoppie/logon");
+        const std::array<XPLMDataRef, 4> bindings{{network, key, seq, g_dref.logon}};
+        bindingChanged = bindings != g_yalConfigBindings;
+        g_yalConfigBindings = bindings;
+        const bool surface = network || key || seq;
+        g_seenYalV1 = g_seenYalV1 || surface;
+        next.source = g_seenYalV1 || g_dref.logon ? "YAL" : "NONE";
+        if (surface && network && key && seq && g_dref.logon
+            && (XPLMGetDataRefTypes(seq) & xplmType_Int)) {
+            const int before = XPLMGetDatai(seq);
+            std::string provider, si, hoppie;
+            if (before > 0 && ReadConfigString(network, &provider, 32)
+                && ReadConfigString(key, &si) && ReadConfigString(g_dref.logon, &hoppie)
+                && before == XPLMGetDatai(seq)) {
+                RememberSecret(si);
+                RememberSecret(hoppie);
+                complete = provider == "HOPPIE" || provider == "SAYINTENTIONS";
+                next.network = provider == "SAYINTENTIONS" ? yal::Network::SayIntentions : yal::Network::Hoppie;
+                next.key = next.network == yal::Network::SayIntentions ? si : Trim(hoppie);
+                next.valid = complete && !next.key.empty()
+                    && (next.network != yal::Network::SayIntentions || (hoppie.empty() && yal::ValidSiKey(si)));
+                state = next.valid ? "READY" : "INVALID";
+            } else if (before > 0) state = "INVALID";
+        } else if (g_seenYalV1) {
+            state = surface ? "WAIT_CONFIG" : "WAIT_REBIND";
+        } else if (g_dref.logon) {
+            complete = ReadConfigString(g_dref.logon, &next.key);
+            next.key = Trim(next.key);
+            RememberSecret(next.key);
+            next.valid = complete && !next.key.empty();
+            state = next.valid ? "READY" : "INVALID";
+        } else if (g_configPinned && g_pinnedConfig.source == "PREFS") {
+            // Definite preference deletion is a committed source transition.
+            complete = true;
+        }
+    }
+    if (complete && g_configPinned && !SameTransportProfile(next, g_pinnedConfig)) g_restartRequired = true;
+    if (g_restartRequired) next.valid = false;
+    if (bindingChanged || !SameTransportProfile(next, g_transportConfig) || next.valid != g_transportConfig.valid) {
+        CancelNetwork();
+    }
+    g_transportConfig = std::move(next);
+    g_configState = std::move(state);
+    PublishConfigState();
+}
+
+void PinTransportConfig() {
+    if (!g_configPinned) {
+        g_pinnedConfig = g_transportConfig;
+        g_configPinned = true;
+        PublishConfigState();
+    }
+}
+
 bool IsFastPollEnabled() {
     if (g_autarkMode && g_autarkConfig.hasPollFast) {
         return g_autarkConfig.pollFast;
@@ -3725,181 +3943,6 @@ std::string QuoteForLog(const std::string& s) {
     return "\"" + JsonEscape(s) + "\"";
 }
 
-#ifndef _WIN32
-size_t CurlWrite(void* contents, size_t size, size_t nmemb, void* userp) {
-    size_t total = size * nmemb;
-    std::string* out = static_cast<std::string*>(userp);
-    out->append(static_cast<char*>(contents), total);
-    return total;
-}
-#endif
-
-bool PostForm(const std::string& postFields, std::string* response, std::string* error, long* httpCode) {
-#ifdef _WIN32
-    if (response) {
-        response->clear();
-    }
-    if (httpCode) {
-        *httpCode = 0;
-    }
-
-    std::wstring urlW = Utf8ToWide(kHoppieUrl);
-    URL_COMPONENTS comps{};
-    comps.dwStructSize = sizeof(comps);
-    comps.dwSchemeLength = static_cast<DWORD>(-1);
-    comps.dwHostNameLength = static_cast<DWORD>(-1);
-    comps.dwUrlPathLength = static_cast<DWORD>(-1);
-    comps.dwExtraInfoLength = static_cast<DWORD>(-1);
-
-    if (!WinHttpCrackUrl(urlW.c_str(), 0, 0, &comps)) {
-        if (error) { *error = WinHttpError(GetLastError()); }
-        return false;
-    }
-
-    std::wstring host(comps.lpszHostName, comps.dwHostNameLength);
-    std::wstring path;
-    if (comps.dwUrlPathLength && comps.lpszUrlPath) {
-        path.assign(comps.lpszUrlPath, comps.dwUrlPathLength);
-    }
-    if (comps.dwExtraInfoLength && comps.lpszExtraInfo) {
-        path.append(comps.lpszExtraInfo, comps.dwExtraInfoLength);
-    }
-    bool secure = comps.nScheme == INTERNET_SCHEME_HTTPS;
-
-    HINTERNET hSession = WinHttpOpen(L"YAL-HoppieHelper/2.2",
-                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                     WINHTTP_NO_PROXY_NAME,
-                                     WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) {
-        if (error) { *error = WinHttpError(GetLastError()); }
-        return false;
-    }
-    WinHttpSetTimeouts(hSession, 10000, 10000, 15000, 15000);
-
-    HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), comps.nPort, 0);
-    if (!hConnect) {
-        if (error) { *error = WinHttpError(GetLastError()); }
-        WinHttpCloseHandle(hSession);
-        return false;
-    }
-
-    DWORD flags = secure ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", path.c_str(),
-                                            nullptr, WINHTTP_NO_REFERER,
-                                            WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (!hRequest) {
-        if (error) { *error = WinHttpError(GetLastError()); }
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return false;
-    }
-
-    const wchar_t* headers = L"Content-Type: application/x-www-form-urlencoded\r\n";
-    BOOL ok = WinHttpSendRequest(hRequest, headers, -1L,
-                                 (LPVOID)postFields.data(),
-                                 static_cast<DWORD>(postFields.size()),
-                                 static_cast<DWORD>(postFields.size()), 0);
-    if (!ok) {
-        if (error) { *error = WinHttpError(GetLastError()); }
-        WinHttpCloseHandle(hRequest);
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return false;
-    }
-
-    ok = WinHttpReceiveResponse(hRequest, nullptr);
-    if (!ok) {
-        if (error) { *error = WinHttpError(GetLastError()); }
-        WinHttpCloseHandle(hRequest);
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return false;
-    }
-
-    DWORD status = 0;
-    DWORD statusSize = sizeof(status);
-    if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
-                            WINHTTP_NO_HEADER_INDEX)) {
-        if (httpCode) {
-            *httpCode = static_cast<long>(status);
-        }
-    }
-
-    std::string resp;
-    for (;;) {
-        DWORD available = 0;
-        if (!WinHttpQueryDataAvailable(hRequest, &available)) {
-            break;
-        }
-        if (available == 0) {
-            break;
-        }
-        std::string chunk;
-        chunk.resize(available);
-        DWORD read = 0;
-        if (!WinHttpReadData(hRequest, &chunk[0], available, &read)) {
-            break;
-        }
-        chunk.resize(read);
-        resp += chunk;
-    }
-
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-
-    if (response) {
-        *response = resp;
-    }
-    if (status != 200) {
-        if (error) { *error = "HTTP " + std::to_string(status); }
-        return false;
-    }
-    return true;
-#else
-    CURL* curl = curl_easy_init();
-    if (!curl) {
-        if (error) { *error = "curl_easy_init failed"; }
-        return false;
-    }
-
-    std::string resp;
-    curl_easy_setopt(curl, CURLOPT_URL, kHoppieUrl);
-    curl_easy_setopt(curl, CURLOPT_POST, 1L);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postFields.c_str());
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "YAL-HoppieHelper/2.2");
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWrite);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
-
-    CURLcode res = curl_easy_perform(curl);
-    if (res != CURLE_OK) {
-        if (error) { *error = curl_easy_strerror(res); }
-        curl_easy_cleanup(curl);
-        return false;
-    }
-
-    long code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(curl);
-    if (httpCode) {
-        *httpCode = code;
-    }
-
-    if (code != 200) {
-        if (error) { *error = "HTTP " + std::to_string(code); }
-        return false;
-    }
-
-    if (response) {
-        *response = resp;
-    }
-    return true;
-#endif
-}
 
 bool BuildPostFields(const HttpJob& job, std::string* out) {
     std::ostringstream ss;
@@ -3918,6 +3961,12 @@ bool BuildPostFields(const HttpJob& job, std::string* out) {
 HttpResult RunHttpJob(const HttpJob& job) {
     HttpResult result;
     result.type = job.type;
+    result.network = job.network;
+    result.requestId = job.requestId;
+    result.weatherId = job.weatherId;
+    result.weatherKind = job.weatherKind;
+    result.station = job.station;
+    result.deadline = job.deadline;
     result.transportGeneration = job.transportGeneration;
     result.lifecycleGeneration = job.lifecycleGeneration;
     result.sourceQueueRaw = job.sourceQueueRaw;
@@ -3951,14 +4000,29 @@ HttpResult RunHttpJob(const HttpJob& job) {
         return result;
     }
 
-    std::string resp;
-    std::string err;
-    long httpCode = 0;
-    bool ok = PostForm(post, &resp, &err, &httpCode);
-    result.ok = ok;
-    result.response = resp;
-    result.error = err;
-    result.httpCode = httpCode;
+    yal::http::Request request;
+    request.endpoint = job.type == JobType::Weather ? yal::http::Endpoint::SiWeather
+        : (job.network == yal::Network::SayIntentions ? yal::http::Endpoint::SiAcars : yal::http::Endpoint::Hoppie);
+    request.body = std::move(post);
+    request.key = job.logon;
+    request.station = job.station;
+    request.deadline = job.deadline == std::chrono::steady_clock::time_point{}
+        ? g_clock() + std::chrono::seconds(15) : job.deadline;
+    request.cancelled = [generation = job.transportGeneration, lifecycle = job.lifecycleGeneration,
+                         wx = job.weatherId] {
+        return !g_running.load() || !g_prereqsObserved.load() || generation != g_transportGeneration.load()
+            || lifecycle != g_lifecycleGeneration.load() || (wx && wx != g_weatherId.load());
+    };
+    if (request.cancelled()) {
+        result.error = "CANCELLED";
+        return result;
+    }
+    auto response = g_httpExecutor(request);
+    result.ok = response.ok;
+    result.submitted = response.submitted;
+    result.response = std::move(response.body);
+    result.error = std::move(response.error);
+    result.httpCode = response.status;
     result.requestTo = job.to;
     result.requestMsgType = job.msg_type;
     result.requestPacket = job.packet;
@@ -4035,6 +4099,22 @@ bool IsHoppieErrorBody(const std::string& raw) {
         || (lower.size() > 5
             && lower.compare(0, 5, "error") == 0
             && (std::isspace(static_cast<unsigned char>(lower[5])) || lower[5] == '{'));
+}
+
+bool IsValidSiAcarsResponse(const std::string& raw) {
+    const std::string s = Trim(raw);
+    if (s.find('\0') != std::string::npos || s.size() < 2 || ToLower(s.substr(0, 2)) != "ok") return false;
+    if (s.size() == 2) return true;
+    const std::string rest = Trim(s.substr(2));
+    std::vector<HoppieFrame> frames;
+    if (!ExtractHoppieFrames(rest, &frames)) return false;
+    size_t cursor = 0;
+    for (const auto& frame : frames) {
+        while (cursor < rest.size() && std::isspace(static_cast<unsigned char>(rest[cursor]))) ++cursor;
+        if (rest.compare(cursor, frame.raw.size(), frame.raw) != 0) return false;
+        cursor += frame.raw.size();
+    }
+    return Trim(rest.substr(cursor)).empty();
 }
 
 bool ParseHoppiePayload(const std::string& raw, std::string* from, std::string* type, std::string* packet) {
@@ -4222,6 +4302,9 @@ void RefreshOptionalYalVoiceDataRefs() {
 }
 
 void ApplyInboxMessage(const InboundMessage& msg) {
+    if (msg.transportGeneration != g_transportGeneration.load()
+        || msg.lifecycleGeneration != g_lifecycleGeneration.load()
+        || !g_transportConfig.valid || g_restartRequired || !g_prereqsObserved.load()) return;
     bool publishVoice = ShouldPublishVoiceMessage(msg);
     SetDataRefString(g_dref.poll_message_origin, msg.origin);
     SetDataRefString(g_dref.poll_message_from, msg.from);
@@ -4234,6 +4317,10 @@ void ApplyInboxMessage(const InboundMessage& msg) {
     }
     if (publishVoice) {
         RefreshOptionalYalVoiceDataRefs();
+        publishVoice = g_dref.voice_text && g_dref.voice_seq
+            && (XPLMGetDataRefTypes(g_dref.voice_text) & xplmType_Data)
+            && (XPLMGetDataRefTypes(g_dref.voice_seq) & xplmType_Int)
+            && XPLMCanWriteDataRef(g_dref.voice_text) && XPLMCanWriteDataRef(g_dref.voice_seq);
     }
     if (publishVoice && g_dref.voice_text) {
         std::string voice = msg.packet.empty() ? msg.raw : msg.packet;
@@ -4256,6 +4343,8 @@ void QueueInboundMessage(const std::string& origin, const std::string& raw, cons
         return;
     }
     for (auto& msg : messages) {
+        msg.transportGeneration = g_transportGeneration.load();
+        msg.lifecycleGeneration = g_lifecycleGeneration.load();
         NormalizeDirectInfoResponse(&msg, requestTo, requestMsgType);
         std::string payload = msg.packet.empty() ? msg.raw : msg.packet;
         if (IsPlainAckMessage(msg)) {
@@ -4269,7 +4358,7 @@ void QueueInboundMessage(const std::string& origin, const std::string& raw, cons
             + " from=" + msg.from
             + " type=" + msg.type
             + " payload=" + QuoteForLog(payload));
-        if (InboxHasMessage()) {
+        if (InboxHasMessage() || !g_pendingInbox.empty()) {
             g_pendingInbox.push_back(std::move(msg));
             Log(LOG_INFO, "Inbox busy; queued " + origin + " message.");
             continue;
@@ -4285,6 +4374,14 @@ void DeliverQueuedInboxIfEmpty() {
     InboundMessage msg = std::move(g_pendingInbox.front());
     g_pendingInbox.pop_front();
     ApplyInboxMessage(msg);
+}
+
+bool WeatherInboxBusy() {
+    return InboxHasMessage() || !g_pendingInbox.empty()
+        || !GetDataRefString(g_dref.poll_message_origin).empty()
+        || !GetDataRefString(g_dref.poll_message_from).empty()
+        || !GetDataRefString(g_dref.poll_message_type).empty()
+        || !GetDataRefString(g_dref.poll_message_packet).empty();
 }
 
 bool AreCommPrereqsReady(const std::string& logon, const std::string& callsign, bool* avionicsOkOut) {
@@ -4321,6 +4418,68 @@ void WorkerLoop(const std::shared_ptr<WorkerState>& state) {
     state->done.store(true);
 }
 
+bool IsNetworkJob(JobType type) {
+    return type == JobType::Send || type == JobType::Poll || type == JobType::Weather;
+}
+
+void NetworkWorkerLoop(const std::shared_ptr<WorkerState>& state) {
+    while (!state->stop.load()) {
+        HttpJob job;
+        {
+            std::unique_lock<std::mutex> lock(g_mutex);
+            g_netCv.wait(lock, [&] { return state->stop.load() || !g_netJobs.empty(); });
+            if (state->stop.load()) break;
+            job = std::move(g_netJobs.front());
+            g_netJobs.pop();
+            if (!g_prereqsObserved.load() || job.transportGeneration != g_transportGeneration.load()
+                || job.lifecycleGeneration != g_lifecycleGeneration.load()) continue;
+            // Admission is serialized with invalidation; later cancellation
+            // cannot retract a request the platform has already submitted.
+            state->busy.store(true);
+        }
+        auto result = RunHttpJob(job);
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_results.push(std::move(result));
+            state->busy.store(false);
+        }
+    }
+    state->done.store(true);
+}
+
+void EnsureNetworkWorker() {
+    if (!g_running.load()) return;
+    ReapRetiredWorkers(false);
+    if (!g_retiredNetWorkers.empty()) return;
+    if (g_netWorker.joinable()) return;
+    g_netWorkerState = std::make_shared<WorkerState>();
+    g_netWorker = std::thread(NetworkWorkerLoop, g_netWorkerState);
+}
+
+void CancelNetwork() {
+    g_prereqsObserved.store(false);
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_transportGeneration.fetch_add(1);
+        g_weatherId.fetch_add(1);
+        std::queue<HttpJob> empty;
+        std::swap(g_netJobs, empty);
+    }
+    g_waitingSiSend.reset();
+    g_waitingWeather.reset();
+    g_failedSiTakeover.reset();
+    g_sendPending = g_pollPending = g_weatherPending = false;
+    g_siOutboxArmed = false;
+    g_observedOutbox.clear();
+    g_pendingInbox.clear();
+    g_recentInboundMessages.clear();
+    g_commEstablished = false;
+    g_consecutiveFailures = 0;
+    g_retryNotBefore = 0;
+    g_nextPollTime = 0;
+    g_netCv.notify_all();
+}
+
 void DropQueuedHoppieJobs() {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::queue<HttpJob> kept;
@@ -4351,19 +4510,29 @@ void EnsureWorkerThread() {
 }
 
 void EnqueueJob(HttpJob job) {
-    EnsureWorkerThread();
     job.lifecycleGeneration = g_lifecycleGeneration.load();
-    if (job.type == JobType::Send || job.type == JobType::Poll) {
+    if (IsNetworkJob(job.type)) {
+        if (!g_transportConfig.valid || g_restartRequired || !g_running.load() || IsHoppiePassiveMode()) return;
+        PinTransportConfig();
+        EnsureNetworkWorker();
         job.transportGeneration = g_transportGeneration.load();
+        job.network = g_transportConfig.network;
+        job.requestId = ++g_requestId;
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_netJobs.push(std::move(job));
+        g_netCv.notify_one();
+        return;
     }
+    EnsureWorkerThread();
     std::lock_guard<std::mutex> lock(g_mutex);
     g_jobs.push(std::move(job));
     g_cv.notify_one();
 }
 
 void RetireCurrentWorker() {
-    if (g_workerState) {
-        g_workerState->stop.store(true);
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_workerState) g_workerState->stop.store(true);
     }
     g_cv.notify_all();
     if (g_worker.joinable()) {
@@ -4373,6 +4542,12 @@ void RetireCurrentWorker() {
 }
 
 void ReapRetiredWorkers(bool joinAll) {
+    for (auto it = g_retiredNetWorkers.begin(); it != g_retiredNetWorkers.end();) {
+        if (joinAll || it->state->done.load()) {
+            if (it->thread.joinable()) it->thread.join();
+            it = g_retiredNetWorkers.erase(it);
+        } else ++it;
+    }
     for (auto it = g_retiredWorkers.begin(); it != g_retiredWorkers.end();) {
         if (joinAll || (it->state && it->state->done.load())) {
             if (it->thread.joinable()) {
@@ -4410,6 +4585,7 @@ void NoteTransportSuccess() {
 }
 
 void ClearOutboxForCompletedJob(const HttpResult& res) {
+    if (res.network == yal::Network::SayIntentions) return;
     if (res.sourceQueueRaw.empty()) {
         const std::string to = Trim(GetDataRefString(g_dref.send_message_to));
         const std::string type = Trim(GetDataRefString(g_dref.send_message_type));
@@ -4431,6 +4607,19 @@ void ClearOutboxForCompletedJob(const HttpResult& res) {
     }
 }
 
+bool HasCompetingAcarsPayload(std::queue<HttpResult> results) {
+    while (!results.empty()) {
+        const auto& res = results.front();
+        if ((res.type == JobType::Send || res.type == JobType::Poll) && res.ok
+            && res.lifecycleGeneration == g_lifecycleGeneration.load()
+            && res.transportGeneration == g_transportGeneration.load()
+            && !IsOkOnlyCaseInsensitive(res.response) && !IsHoppieErrorBody(res.response)
+            && (res.network != yal::Network::SayIntentions || IsValidSiAcarsResponse(res.response))) return true;
+        results.pop();
+    }
+    return false;
+}
+
 void DrainResults(bool allowHoppieDelivery) {
     std::queue<HttpResult> results;
     {
@@ -4443,11 +4632,12 @@ void DrainResults(bool allowHoppieDelivery) {
         if (res.lifecycleGeneration != g_lifecycleGeneration.load()) {
             continue;
         }
-        if ((res.type == JobType::Send || res.type == JobType::Poll)
+        if (IsNetworkJob(res.type)
             && res.transportGeneration != g_transportGeneration.load()) {
             continue;
         }
-        if ((res.type == JobType::Send || res.type == JobType::Poll) && !allowHoppieDelivery) {
+        if (res.type == JobType::Weather && res.weatherId == g_activeWeatherId) g_weatherPending = false;
+        if (IsNetworkJob(res.type) && !allowHoppieDelivery) {
             if (res.type == JobType::Send) {
                 g_sendPending = false;
             } else {
@@ -4455,14 +4645,46 @@ void DrainResults(bool allowHoppieDelivery) {
             }
             continue;
         }
+        if (res.type == JobType::Weather) {
+            if (res.weatherId != g_weatherId.load() || g_clock() >= res.deadline
+                || !g_transportConfig.valid || g_restartRequired || !GetDataRefBool(g_dref.comm_ready)
+                || WeatherInboxBusy() || HasCompetingAcarsPayload(results)) {
+                SetLastError("SI_WEATHER_DISCARDED");
+                continue;
+            }
+            if (!res.ok) {
+                SetLastError("SI_WEATHER_TRANSPORT_FAILED");
+                continue;
+            }
+            const auto decoded = yal::DecodeWeather(res.response, res.weatherKind, res.station);
+            if (decoded.code == yal::WeatherCode::Invalid) {
+                SetLastError("SI_WEATHER_INVALID");
+                continue;
+            }
+            InboundMessage msg;
+            msg.origin = "response";
+            msg.from = "acars";
+            msg.type = "info";
+            msg.packet = msg.raw = decoded.packet;
+            msg.transportGeneration = res.transportGeneration;
+            msg.lifecycleGeneration = res.lifecycleGeneration;
+            ApplyInboxMessage(msg);
+            SetLastError(decoded.code == yal::WeatherCode::NoData ? "SI_WEATHER_UNAVAILABLE" : "");
+            continue;
+        }
+        if (IsNetworkJob(res.type) && res.network == yal::Network::SayIntentions
+            && res.ok && !IsHoppieErrorBody(res.response) && !IsValidSiAcarsResponse(res.response)) {
+            res.ok = false;
+            res.error = "INVALID_PROTOCOL";
+        }
         if (res.type == JobType::Send) {
             g_sendPending = false;
             if (res.ok && IsHoppieErrorBody(res.response)) {
                 ClearOutboxForCompletedJob(res);
-                SetLastError("Send rejected: " + Trim(res.response));
+                SetLastError("Send rejected");
                 SetLastHttp("send: " + std::to_string(res.httpCode));
                 LogWire("TX rejected http=" + std::to_string(res.httpCode)
-                    + " body=" + QuoteForLog(res.response));
+                    + " protocol=rejected");
                 NoteTransportFailure();
             } else if (res.ok) {
                 ClearOutboxForCompletedJob(res);
@@ -4474,22 +4696,23 @@ void DrainResults(bool allowHoppieDelivery) {
                 SetLastError("");
                 SetLastHttp("send: " + std::to_string(res.httpCode));
                 LogWire("TX result http=" + std::to_string(res.httpCode)
-                    + " body=" + QuoteForLog(res.response));
+                    + " protocol=accepted");
                 QueueInboundMessage("response", res.response, res.requestTo, res.requestMsgType, res.requestPacket);
             } else {
-                SetLastError("Send failed: " + res.error);
+                SetLastError(res.network == yal::Network::SayIntentions && res.submitted
+                    ? "SI_SEND_OUTCOME_UNKNOWN" : "Send failed");
                 SetLastHttp("send: " + std::to_string(res.httpCode));
                 LogWire("TX failed http=" + std::to_string(res.httpCode)
-                    + " error=" + QuoteForLog(res.error));
+                    + " transport=failed");
                 NoteTransportFailure();
             }
         } else if (res.type == JobType::Poll) {
             g_pollPending = false;
             if (res.ok && IsHoppieErrorBody(res.response)) {
-                SetLastError("Poll rejected: " + Trim(res.response));
+                SetLastError("Poll rejected");
                 SetLastHttp("poll: " + std::to_string(res.httpCode));
                 LogWire("RX poll rejected http=" + std::to_string(res.httpCode)
-                    + " body=" + QuoteForLog(res.response));
+                    + " protocol=rejected");
                 NoteTransportFailure();
             } else if (res.ok) {
                 bool okOnly = IsOkOnlyCaseInsensitive(res.response);
@@ -4500,16 +4723,16 @@ void DrainResults(bool allowHoppieDelivery) {
                 NoteTransportSuccess();
                 if (!okOnly) {
                     LogWire("RX poll http=" + std::to_string(res.httpCode)
-                        + " body=" + QuoteForLog(res.response));
+                        + " protocol=accepted");
                     QueueInboundMessage("poll", res.response);
                 }
                 SetLastError("");
                 SetLastHttp("poll: " + std::to_string(res.httpCode));
             } else {
-                SetLastError("Poll failed: " + res.error);
+                SetLastError("Poll failed");
                 SetLastHttp("poll: " + std::to_string(res.httpCode));
                 LogWire("RX poll failed http=" + std::to_string(res.httpCode)
-                    + " error=" + QuoteForLog(res.error));
+                    + " transport=failed");
                 NoteTransportFailure();
             }
         } else if (res.type == JobType::UpdateScan) {
@@ -4652,6 +4875,169 @@ bool UpdateCallsign() {
     return false;
 }
 
+bool ObserveSiOutbox(bool ready) {
+    std::string to, type, packet, raw;
+    if (!ReadConfigString(g_dref.send_message_to, &to, 2046)
+        || !ReadConfigString(g_dref.send_message_type, &type, 2046)
+        || !ReadConfigString(g_dref.send_message_packet, &packet, 2046)
+        || (g_dref.send_queue && !ReadConfigString(g_dref.send_queue, &raw, 2046))) {
+        SetLastError("SI_OUTBOX_INVALID");
+        return false;
+    }
+    const bool structured = !to.empty() || !type.empty() || !packet.empty();
+    if (g_failedSiTakeover) {
+        // An unconfirmed destructive clear is never a dispatch/retry licence.
+        // Retain its snapshot until a checked empty boundary, or repair only
+        // an unambiguously partial remainder of that exact captured envelope.
+        auto& failed = *g_failedSiTakeover;
+        SetLastError("SI_OUTBOX_TAKEOVER_FAILED_NOT_SENT");
+        if (!structured && raw.empty()) {
+            g_failedSiTakeover.reset();
+            g_siOutboxArmed = true;
+            g_observedOutbox.clear();
+            return false;
+        }
+        if (raw.empty() && structured && (to.empty() || type.empty() || packet.empty())
+            && (to.empty() || to == failed.to) && (type.empty() || type == failed.type)
+            && (packet.empty() || packet == failed.packet)
+            && XPLMCanWriteDataRef(g_dref.send_message_to)
+            && XPLMCanWriteDataRef(g_dref.send_message_type)
+            && XPLMCanWriteDataRef(g_dref.send_message_packet)) {
+            SetDataRefString(g_dref.send_message_to, "");
+            SetDataRefString(g_dref.send_message_type, "");
+            SetDataRefString(g_dref.send_message_packet, "");
+        }
+        return false;
+    }
+    if (!structured && raw.empty()) {
+        g_siOutboxArmed = true;
+        g_observedOutbox.clear();
+        return false;
+    }
+    if (!g_siOutboxArmed) {
+        SetLastError("SI_OUTBOX_REARM_REQUIRED");
+        return false;
+    }
+    if (structured && (!raw.empty() || to.empty() || type.empty() || packet.empty())) {
+        SetLastError("SI_OUTBOX_AMBIGUOUS");
+        return false;
+    }
+    HttpJob job;
+    job.type = JobType::Send;
+    job.logon = g_transportConfig.key;
+    job.from = Trim(GetDataRefString(g_dref.callsign));
+    job.to = Trim(to);
+    job.msg_type = Trim(type);
+    job.packet = packet;
+    job.sourceQueueRaw = raw;
+    if (!structured) {
+        LegacyOutboxMessage parsed;
+        if (!ParseLegacyOutboxMessage(raw, &parsed)) {
+            SetLastError("SI_OUTBOX_INVALID");
+            std::string check;
+            if (XPLMCanWriteDataRef(g_dref.send_queue)
+                && ReadConfigString(g_dref.send_queue, &check, 2046) && check == raw) {
+                SetDataRefString(g_dref.send_queue, "");
+                if (!ReadConfigString(g_dref.send_queue, &check, 2046) || !check.empty()) {
+                    g_failedSiTakeover = std::make_unique<FailedSiTakeover>(FailedSiTakeover{job, to, type, packet, raw});
+                }
+            }
+            return false;
+        }
+        job.to = parsed.to;
+        job.msg_type = parsed.type;
+        job.packet = parsed.packet;
+    }
+    const std::string fingerprint = std::to_string(to.size()) + ":" + to
+        + std::to_string(type.size()) + ":" + type + std::to_string(packet.size()) + ":" + packet + raw;
+    const auto weather = yal::ParseWeatherRequest(job.to, job.msg_type, job.packet);
+    if (fingerprint != g_observedOutbox) {
+        g_observedOutbox = fingerprint;
+        g_outboxObservedAt = g_clock();
+        if (weather.recognized) {
+            g_weatherId.fetch_add(1);
+            g_waitingWeather.reset();
+        }
+    }
+    if (!weather.recognized && (!ready || g_waitingSiSend)) return false;
+    const bool reject = weather.recognized && (!weather.valid || !ready || WeatherInboxBusy());
+    job.type = weather.recognized ? JobType::Weather : JobType::Send;
+    job.weatherId = weather.recognized ? g_weatherId.load() : 0;
+    job.weatherKind = weather.kind;
+    job.station = weather.station;
+    job.deadline = weather.recognized ? g_outboxObservedAt + std::chrono::seconds(15)
+                                      : std::chrono::steady_clock::time_point{};
+    // Reserve the immutable envelope before exposing a confirmed empty boundary.
+    auto owned = std::make_unique<HttpJob>(job);
+    auto failure = [&] {
+        g_failedSiTakeover = std::make_unique<FailedSiTakeover>(FailedSiTakeover{*owned, to, type, packet, raw});
+        g_siOutboxArmed = false;
+        SetLastError("SI_OUTBOX_TAKEOVER_FAILED_NOT_SENT");
+        return false;
+    };
+    if (structured) {
+        if (!XPLMCanWriteDataRef(g_dref.send_message_to)
+            || !XPLMCanWriteDataRef(g_dref.send_message_type)
+            || !XPLMCanWriteDataRef(g_dref.send_message_packet)) return false;
+        std::string checkTo, checkType, checkPacket;
+        if (!ReadConfigString(g_dref.send_message_to, &checkTo, 2046)
+            || !ReadConfigString(g_dref.send_message_type, &checkType, 2046)
+            || !ReadConfigString(g_dref.send_message_packet, &checkPacket, 2046)
+            || checkTo != to || checkType != type || checkPacket != packet) return false;
+        SetDataRefString(g_dref.send_message_to, "");
+        SetDataRefString(g_dref.send_message_type, "");
+        SetDataRefString(g_dref.send_message_packet, "");
+        if (!ReadConfigString(g_dref.send_message_to, &checkTo, 2046)
+            || !ReadConfigString(g_dref.send_message_type, &checkType, 2046)
+            || !ReadConfigString(g_dref.send_message_packet, &checkPacket, 2046)
+            || !checkTo.empty() || !checkType.empty() || !checkPacket.empty()) return failure();
+    } else {
+        if (!XPLMCanWriteDataRef(g_dref.send_queue)) return false;
+        std::string check;
+        if (!ReadConfigString(g_dref.send_queue, &check, 2046) || check != raw) return false;
+        SetDataRefString(g_dref.send_queue, "");
+        if (!ReadConfigString(g_dref.send_queue, &check, 2046) || !check.empty()) return failure();
+    }
+    g_observedOutbox.clear();
+    if (reject) {
+        SetLastError(weather.valid ? "SI_WEATHER_BUSY_OR_NOT_READY" : "SI_WEATHER_UNSUPPORTED");
+    } else if (weather.recognized) g_waitingWeather = std::move(owned);
+    else g_waitingSiSend = std::move(owned);
+    return true;
+}
+
+void ScheduleSiJobs(bool prereqs, bool commReady, double now) {
+    EnsureNetworkWorker();
+    if (!prereqs || g_sendPending || g_pollPending || g_weatherPending || now < g_retryNotBefore) return;
+    if (!commReady || now >= g_nextPollTime) {
+        HttpJob poll;
+        poll.type = JobType::Poll;
+        poll.logon = g_transportConfig.key;
+        poll.from = poll.to = Trim(GetDataRefString(g_dref.callsign));
+        poll.msg_type = "poll";
+        EnqueueJob(poll);
+        g_pollPending = true;
+        ScheduleNextPollTime(now);
+        return;
+    }
+    if (g_waitingWeather && g_clock() >= g_waitingWeather->deadline) {
+        g_waitingWeather.reset();
+        SetLastError("SI_WEATHER_EXPIRED");
+    }
+    if (g_waitingWeather && (!g_waitingSiSend || !g_lastScheduledWeather)) {
+        g_activeWeatherId = g_waitingWeather->weatherId;
+        EnqueueJob(*g_waitingWeather);
+        g_waitingWeather.reset();
+        g_weatherPending = true;
+        g_lastScheduledWeather = true;
+    } else if (g_waitingSiSend) {
+        EnqueueJob(*g_waitingSiSend);
+        g_waitingSiSend.reset();
+        g_sendPending = true;
+        g_lastScheduledWeather = false;
+    }
+}
+
 void UpdateCommReady(const std::string& logon, const std::string& callsign) {
     bool avionicsOk = true;
     bool prereqsOk = AreCommPrereqsReady(logon, callsign, &avionicsOk);
@@ -4774,6 +5160,8 @@ float FlightLoopCallback(float, float, int, void*) {
         TriggerReload("post-update");
     }
     AutarkUpdate autarkUpdate = UpdateAutarkConfig(now);
+    RefreshTransportConfiguration();
+    EnsureNetworkWorker();
     bool passiveChanged = UpdateZiboHoppiePassiveMode(now);
     RefreshDebugLevel();
 
@@ -4835,9 +5223,7 @@ float FlightLoopCallback(float, float, int, void*) {
         return kFlightLoopInterval;
     }
 
-    DrainResults(true);
     ClearInboxIfRequested();
-    DeliverQueuedInboxIfEmpty();
 
     std::string logon = GetActiveLogon();
     std::string callsign = Trim(GetDataRefString(g_dref.callsign));
@@ -4848,14 +5234,36 @@ float FlightLoopCallback(float, float, int, void*) {
     bool callsignAutark = ApplyAutarkCallsign(&callsign);
     LogCallsignState(callsign, callsignUpdated || callsignAutark);
 
+    const std::string aircraft = GetDataRefString(g_dref.tailnum);
+    if (callsign != g_transportCallsign || aircraft != g_transportAircraft) {
+        CancelNetwork();
+        g_transportCallsign = callsign;
+        g_transportAircraft = aircraft;
+    }
+
+    UpdateCommReady(logon, callsign);
+    const bool currentPrereqs = g_transportConfig.valid && !g_restartRequired
+        && AreCommPrereqsReady(logon, callsign, nullptr);
+    if (!currentPrereqs && g_prereqsObserved.load()) CancelNetwork();
+    g_prereqsObserved.store(currentPrereqs);
+    if (g_transportConfig.valid && g_transportConfig.network == yal::Network::SayIntentions) {
+        ObserveSiOutbox(GetDataRefBool(g_dref.comm_ready) && AreCommPrereqsReady(logon, callsign, nullptr));
+    }
+    DrainResults(currentPrereqs);
+    if (currentPrereqs) DeliverQueuedInboxIfEmpty();
     UpdateCommReady(logon, callsign);
     bool commReady = GetDataRefBool(g_dref.comm_ready);
     LogCommReadyState(commReady);
     LogPollModeChange();
     bool prereqsOk = AreCommPrereqsReady(logon, callsign, nullptr);
 
+    if (g_transportConfig.network == yal::Network::SayIntentions) {
+        if (g_transportConfig.valid) ScheduleSiJobs(prereqsOk, commReady, now);
+        return kFlightLoopInterval;
+    }
+
     const bool retryAllowed = now >= g_retryNotBefore;
-    if (!g_sendPending && !g_updatePending && commReady && retryAllowed) {
+    if (!g_sendPending && commReady && retryAllowed) {
         std::string to = Trim(GetDataRefString(g_dref.send_message_to));
         std::string type = Trim(GetDataRefString(g_dref.send_message_type));
         std::string packet = Trim(GetDataRefString(g_dref.send_message_packet));
@@ -4903,7 +5311,7 @@ float FlightLoopCallback(float, float, int, void*) {
         }
     }
 
-    bool jobPending = g_sendPending || g_pollPending || g_updatePending;
+    bool jobPending = g_sendPending || g_pollPending;
     if (!jobPending && prereqsOk && retryAllowed && (!commReady || now >= g_nextPollTime)) {
         HttpJob job;
         job.type = JobType::Poll;
@@ -4959,7 +5367,7 @@ void FindDataRefs() {
 }
 
 bool HasCoreDataRefs() {
-    if (!g_autarkMode && !g_dref.logon) {
+    if (!g_autarkMode && !g_dref.logon && !g_seenYalV1) {
         return false;
     }
     return g_dref.comm_ready
@@ -5039,9 +5447,19 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
     std::strncpy(outSig, kPluginSig, 255);
     std::strncpy(outDesc, kPluginDesc, 255);
     XPLMDebugString("[YAL HoppieHelper] Starting plugin\n");
+    RegisterConfigDataRefs();
+    for (const auto& def : g_configDataRefs) {
+        if (!def.owned) {
+            UnregisterConfigDataRefs();
+            return 0;
+        }
+    }
 
 #ifndef _WIN32
-    curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+        UnregisterConfigDataRefs();
+        return 0;
+    }
 #endif
     FindDataRefs();
     return 1;
@@ -5051,6 +5469,7 @@ PLUGIN_API void XPluginStop() {
     XPluginDisable();
     ReapRetiredWorkers(true);
     UnregisterHoppieDataRefs();
+    UnregisterConfigDataRefs();
 #ifndef _WIN32
     curl_global_cleanup();
 #endif
@@ -5068,6 +5487,7 @@ PLUGIN_API int XPluginEnable() {
     g_autarkAppliedCallsign.clear();
     g_hoppiePassiveMode.store(false);
     AutarkUpdate autarkUpdate = UpdateAutarkConfig(now);
+    RefreshTransportConfiguration();
     UpdateZiboHoppiePassiveMode(now);
     if (!IsHoppiePassiveMode()) {
         EnsureHoppieDataRefs();
@@ -5139,7 +5559,7 @@ PLUGIN_API void XPluginDisable() {
     XPLMUnregisterFlightLoopCallback(FlightLoopCallback, nullptr);
     g_running.store(false);
     g_lifecycleGeneration.fetch_add(1);
-    g_transportGeneration.fetch_add(1);
+    CancelNetwork();
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         std::queue<HttpJob> emptyJobs;
@@ -5148,6 +5568,14 @@ PLUGIN_API void XPluginDisable() {
         std::swap(g_results, emptyResults);
     }
     RetireCurrentWorker();
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_netWorkerState) g_netWorkerState->stop.store(true);
+    }
+    g_netCv.notify_all();
+    if (g_netWorker.joinable()) g_retiredNetWorkers.push_back({std::move(g_netWorker), g_netWorkerState});
+    g_netWorkerState.reset();
+    PublishConfigState();
     g_commEstablished = false;
     g_sendPending = false;
     g_pollPending = false;
@@ -5208,4 +5636,12 @@ PLUGIN_API void XPluginDisable() {
     Log(LOG_INFO, "Disabled");
 }
 
-PLUGIN_API void XPluginReceiveMessage(XPLMPluginID, int, void*) {}
+PLUGIN_API void XPluginReceiveMessage(XPLMPluginID, int message, void* param) {
+    if (message == XPLM_MSG_PLANE_LOADED && reinterpret_cast<intptr_t>(param) == 0) {
+        CancelNetwork();
+        g_transportCallsign.clear();
+        g_transportAircraft.clear();
+        g_nextRefScanTime = 0;
+        g_refsReady = false;
+    }
+}

@@ -18,14 +18,18 @@
     {
       "name": "build-mac",
       "inherits": "release-base",
-      "generator": "Ninja"
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "12.0"
+      }
     },
     {
       "name": "build-mac-universal",
       "inherits": "release-base",
       "generator": "Ninja",
       "cacheVariables": {
-        "CMAKE_OSX_ARCHITECTURES": "x86_64;arm64"
+        "CMAKE_OSX_ARCHITECTURES": "x86_64;arm64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "12.0"
       }
     },
     {

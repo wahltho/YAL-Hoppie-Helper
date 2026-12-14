@@ -3,6 +3,7 @@
 ## Requirements
 - X-Plane SDK (CHeaders)
 - libcurl (development headers for macOS/Linux)
+- macOS builds target macOS 12.0+ explicitly (universal arm64/x86_64)
 - CMake 3.15+ for manual `cmake -S/-B` builds
 - CMake 3.23+ to use the included `CMakePresets.json`
 
@@ -10,7 +11,7 @@
 - Output names (set by CMake): `mac.xpl`, `lin.xpl`, `win.xpl`.
 - Build directories now live outside the iCloud-synced source tree under `/Users/wahltho/dev/YAL Hoppiehelper/`.
 - Typical output locations: `/Users/wahltho/dev/YAL Hoppiehelper/build-<plat>/mac.xpl`, `/Users/wahltho/dev/YAL Hoppiehelper/build-<plat>/lin.xpl`, `/Users/wahltho/dev/YAL Hoppiehelper/build-<plat>/win.xpl`.
-- X-Plane loads the platform-specific file from `<X-Plane>/Resources/plugins/YAL_hoppiehelper/64/`.
+- X-Plane loads the platform-specific file from `<X-Plane>/Resources/plugins/YAL_HoppieHelper/64/`.
 
 ## Common Requirements
 - Export the SDK path once before configuring:
@@ -110,18 +111,18 @@ podman run --rm -it --platform=linux/amd64 \
 
 ## Staging / Packaging
 ```bash
-mkdir -p deploy/YAL_hoppiehelper/64
+mkdir -p deploy/YAL_HoppieHelper/64
 
 # macOS (universal recommended):
-cp -f "/Users/wahltho/dev/YAL Hoppiehelper/build-mac-universal/mac.xpl" deploy/YAL_hoppiehelper/64/mac.xpl
+rsync -a "/Users/wahltho/dev/YAL Hoppiehelper/build-mac-universal/mac.xpl" deploy/YAL_HoppieHelper/64/mac.xpl
 
 # Linux:
-cp -f "/Users/wahltho/dev/YAL Hoppiehelper/build-lin/lin.xpl" deploy/YAL_hoppiehelper/64/lin.xpl
+rsync -a "/Users/wahltho/dev/YAL Hoppiehelper/build-lin/lin.xpl" deploy/YAL_HoppieHelper/64/lin.xpl
 
 # Windows (Ninja/Container):
-cp -f "/Users/wahltho/dev/YAL Hoppiehelper/build-win/win.xpl" deploy/YAL_hoppiehelper/64/win.xpl
+rsync -a "/Users/wahltho/dev/YAL Hoppiehelper/build-win/win.xpl" deploy/YAL_HoppieHelper/64/win.xpl
 # Windows (Visual Studio Generator):
-# cp -f "/Users/wahltho/dev/YAL Hoppiehelper/build-win-host/Release/win.xpl" deploy/YAL_hoppiehelper/64/win.xpl
+# rsync -a "/Users/wahltho/dev/YAL Hoppiehelper/build-win-host/Release/win.xpl" deploy/YAL_HoppieHelper/64/win.xpl
 ```
 
 ## GitHub Release Workflow

@@ -4,6 +4,11 @@ This guide covers the complete setup from a Hoppie's ACARS logon code to
 weather requests and CPDLC in the Zibo Mod CDU. YAL is optional: the helper can
 use either YAL's settings or its own preference file.
 
+Version 2.3 also supports optional SayIntentions transport. For SI keys, standalone
+settings, restart rules and weather limitations, see
+[the SayIntentions installation section](INSTALL.md#sayintentions).
+The FMC interface remains the same; the public Lua patch and YAL are optional.
+
 ## Before You Start
 
 You need:
