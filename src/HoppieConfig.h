@@ -42,6 +42,7 @@ FileRead ReadPrefsFile(const std::string& path);
 namespace testing {
 // Uses the real reader; invokes the hook once after the first nonempty chunk,
 // on the reading thread. No global hook or production-path callback is retained.
+// Windows file I/O is serialized; hooks must not re-enter the file I/O API.
 FileRead ReadPrefsFileWithFirstChunkHook(const std::string& path,
                                        void (*afterFirstChunk)(void*), void* context);
 }  // namespace testing
@@ -51,6 +52,7 @@ FileRead ReadPrefsFileWithFirstChunkHook(const std::string& path,
 // replacement files are owner-only (POSIX 0600; Windows protected user DACL).
 // Parent directories must already exist and be trusted. Does not promise
 // directory-entry durability across a power failure. Windows needs Advapi32.
+// Windows readers/writers in this module serialize; external locks may fail.
 bool WritePrefsAtomic(const std::string& path, const std::string& text,
                       std::string* error);
 

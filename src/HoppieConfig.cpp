@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -31,6 +32,12 @@ namespace yal {
 namespace {
 
 namespace fs = std::filesystem;
+
+#ifdef _WIN32
+// Win32 replacement may conflict with even short-lived metadata read handles.
+// Serialize this module's readers/writers; external locks still fail closed.
+std::mutex gPrefsFileMutex;
+#endif
 
 bool Space(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
@@ -393,6 +400,9 @@ std::string SerializeProviderPrefs(const std::string& existing, Network network,
 
 FileRead testing::ReadPrefsFileWithFirstChunkHook(const std::string& path,
                                                 void (*afterFirstChunk)(void*), void* context) {
+#ifdef _WIN32
+    std::lock_guard<std::mutex> lock(gPrefsFileMutex);
+#endif
     fs::path nativePath;
     if (!NativePath(path, &nativePath)) return InvalidRead("PREFS_INVALID_PATH");
     const auto kind = Classify(nativePath);
@@ -471,6 +481,9 @@ FileRead ReadPrefsFile(const std::string& path) {
 }
 
 bool WritePrefsAtomic(const std::string& path, const std::string& text, std::string* error) {
+#ifdef _WIN32
+    std::lock_guard<std::mutex> lock(gPrefsFileMutex);
+#endif
     if (error) error->clear();
     fs::path target;
     if (!NativePath(path, &target)) return WriteError(error, "PREFS_INVALID_PATH");

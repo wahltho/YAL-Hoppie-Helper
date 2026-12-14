@@ -26,7 +26,9 @@ Docs:
 - Build instructions: `BUILD.md`
 - Offline developer tests: `Documentation/SAYINTENTIONS_IMPLEMENTATION_TESTS.md`
 
-GitHub releases are packaged from the committed deploy artifacts through `.github/workflows/github-release.yml` and publish a ZIP, text manifest, JSON manifest, and SHA-256 checksums file.
+Releases are built, tested and packaged locally from committed deploy artifacts,
+then uploaded with the GitHub CLI. Each release provides a ZIP, text manifest,
+JSON manifest and SHA-256 checksum file. GitHub Actions are not used.
 
 Local builds are configured to use `/Users/wahltho/dev/YAL Hoppiehelper/` as the build root so the source tree can stay in iCloud without putting CMake build directories there.
 

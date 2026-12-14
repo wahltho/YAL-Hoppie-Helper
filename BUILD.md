@@ -125,11 +125,27 @@ rsync -a "/Users/wahltho/dev/YAL Hoppiehelper/build-win/win.xpl" deploy/YAL_Hopp
 # rsync -a "/Users/wahltho/dev/YAL Hoppiehelper/build-win-host/Release/win.xpl" deploy/YAL_HoppieHelper/64/win.xpl
 ```
 
-## GitHub Release Workflow
-- `.github/workflows/github-release.yml` packages the committed deploy artifacts into GitHub release assets.
+## Local Release Publication
+- Builds, tests and packaging run locally only, including local containers/VMs.
+- Do not use GitHub Actions; commit/push/deploy does not authorize Actions.
 - Release assets:
   - `YAL-HoppieHelper-<version>.zip`
   - `YAL-HoppieHelper-<version>-manifest.txt`
   - `YAL-HoppieHelper-<version>-manifest.json`
   - `YAL-HoppieHelper-<version>-checksums.txt`
-- Rebuild and commit `deploy/YAL_HoppieHelper/64/*.xpl` before running the release workflow, because the workflow packages the binaries already stored in the repo.
+- Rebuild and commit `deploy/YAL_HoppieHelper/64/*.xpl` before packaging.
+- Run the local packager and upload the verified files with the GitHub CLI:
+
+```bash
+out="/Users/wahltho/dev/YAL Hoppiehelper/release-2.3/package"
+PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/test_package_hoppiehelper_release.py
+PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/package_hoppiehelper_release.py \
+  --channel stable --version 2.3 --output-dir "$out"
+gh release create r2.3 "$out"/YAL-HoppieHelper-2.3* \
+  --target "$(git rev-parse HEAD)" --title "YAL HoppieHelper 2.3" \
+  --latest --notes-file Documentation/RELEASE_2_3.md
+```
+
+Use a new version/tag for subsequent releases. Verify published assets and the
+actual production MTK loader/update path after upload; GitHub latest alone is
+not proof that MTK offers an update.

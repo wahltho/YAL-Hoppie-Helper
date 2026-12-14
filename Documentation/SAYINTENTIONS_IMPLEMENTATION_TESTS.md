@@ -2,6 +2,8 @@
 
 This records the pre-release implementation phase. The subsequent 2.3
 build/publication task has separate evidence in [the release receipt](RELEASE_2_3.md).
+The initially prepared GitHub test workflow has since been removed. All builds,
+tests and packaging are local only; see AGENTS.md and BUILD.md.
 
 Date: 2026-12-14. Status: unreleased, uncommitted source candidate.
 Baseline revision: `06981187afe433f0c6e1e3a204c435c93e5646f1` (Helper 2.2).

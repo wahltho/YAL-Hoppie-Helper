@@ -24,7 +24,7 @@ No installed simulator or provider configuration was changed.
 | --- | --- | --- | --- |
 | `mac.xpl` | AppleClang 21.0.0, macOS SDK 27.2, system curl, universal | 798024 | `d5be9938b5652f50981ef2f7a20dde39ac58f1959917b5fef14fffbfd2e207db` |
 | `lin.xpl` | Ubuntu 22.04 amd64, GCC 11.4.0, curl 7.81.0 | 405664 | `0f452ad6be2942d3db463ad782465c8db63e90d838e2e5b13c538c930db0d6b6` |
-| `win.xpl` | MinGW GCC 15.2.0, x86_64, WinHTTP | 1541565 | `e0dbc35e5e174d09a36c11c4dd01de9da7bfb68e34e024051400bf868b26d3e7` |
+| `win.xpl` | MinGW GCC 15.2.0, x86_64, WinHTTP | 1541565 | `236aecd213305da5ba37baf46f0ece43dd174bd7f0d0ad0413db3020b7e8abaa` |
 
 Linux container image:
 `sha256:76ebd2bafbfb7da7f29de6a388ecdc9b1a2f364eef7ea036eca14bab699ce208`.
@@ -39,12 +39,20 @@ Source anchors (SHA-256):
 1355e5ed9ecc2f9eb9d03d590904e6b1639ec1d7aa4e7cc4c9a9c5117aba1316  src/YAL_hoppiehelper.cpp
 f882361a4d9715d510248c8017e30ca94908e47d968859bafd7cd29ab4f15ba9  CMakeLists.txt
 48ec43c2f093d34e6e4a1ee9a291189163200aae6c766102b49dd3a2f71a23bc  CMakePresets.json
+9264b30ac2ea8e3ec5a9a51d479e32f0f31e6b6995bfeae608e6088d1fe5e1b9  src/HoppieConfig.cpp
+afd83118f433d9b24a614345ddca99385a743c9afede04aff51400bf37c95c51  src/HoppieConfig.h
 ```
 
-The reviewed config/HTTP/weather module hashes remain those recorded in the
+The reviewed HTTP/weather module hashes remain those recorded in the
 [implementation receipt](SAYINTENTIONS_IMPLEMENTATION_TESTS.md). The main source
 changed only its version/description after that receipt. CMake additionally
 corrects Linux linking, links Threads and supports a native test scratch root.
+Windows preference replacement additionally retries transient access/sharing
+conflicts at most eight times, with target revalidation before each attempt.
+Own Windows file reads/writes are serialized to prevent metadata handle races;
+external access/sharing conflicts still use the bounded retry/failure policy.
+Persistent locks still fail closed, remove the owned stage and preserve the
+original file; the native Windows regression explicitly verifies this.
 
 Final local qualification:
 
@@ -54,16 +62,24 @@ Final local qualification:
 - Linux amd64 container: 7/7 pass, including actual plugin SDK mocks. Preference
   tests use the native `/tmp` filesystem, not Docker's timestamp-rounding macOS
   bind mount: 22 groups, 735 checks, 0 skipped.
+- Local Windows 11 Parallels VM: all 3 x86_64 test executables pass (MinGW build,
+  Windows on ARM x64 emulation). Configuration: 17 groups, 649 checks; 1 skipped
+  symlink-capability group because this VM does not permit symlink creation.
+  Weather: 148699 checks; HTTP pure/preflight: 46 checks, no network traffic.
+  The configuration regression passed 20 consecutive local Windows runs.
 - All 3 existing packaging tests pass; the packager verifies the full archive,
   both supported products, sizes and SHA-256 values.
 - Independent implementation reviews completed with reported findings closed.
 
-These are not simulator or live Hoppie/SI acceptance tests. Native Windows
-WinHTTP runtime, actual LevelUp/public-patch consumer qualification and audible
+These are not simulator or live Hoppie/SI acceptance tests. Live Windows
+WinHTTP request/callback behavior, actual LevelUp/public-patch consumer qualification and audible
 voice acceptance remain open. The legacy FMC weather interface cannot guarantee
 correlation across hidden resets or fix stock multi-ICAO progression.
 
 ## Distribution
+
+Builds, tests and packaging run locally only. GitHub Actions workflows were
+removed and disabled; publication uses the GitHub CLI/API and local artifacts.
 
 The package retains `wahltho.yal-hoppiehelper`, `xPlaneInstallation`, Zibo and
 LevelUp product IDs, stable/beta support, file sizes/hashes and no preferences
